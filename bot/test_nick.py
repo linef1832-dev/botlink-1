@@ -107,5 +107,12 @@ check("cleared emoji → no colour", m.get("jun88"), None)
 check("new web emoji", m.get("newweb"), "🟢")
 check("unlisted web keeps default", m.get("pg688"), "🟣")
 
+# เปลี่ยนสี 🟡→🟧: ต้องรู้จักตัวเก่าด้วย ไม่งั้นแปะซ้อน
+web_now = {"f168": "🟧"}
+known = nick.all_web_emojis(web_now) | {"🟡"}
+check("old colour stripped", nick.parse_nick("🟡🍀 KWAN", known, set()), ("🟡", "🍀 KWAN", ""))
+check("rebuild single colour", nick.build_nick("🍀 KWAN", "🟧"), "🟧🍀 KWAN")
+check("without history → old colour stuck in name", nick.parse_nick("🟡🍀 KWAN", nick.all_web_emojis(web_now) - {"🟡"}, set())[1], "🟡🍀 KWAN")
+
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)

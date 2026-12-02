@@ -414,6 +414,41 @@ NICK_RETRY_AFTER = 300            # เปลี่ยนชื่อไม่�
 
 WEB_EMOJI: dict[str, str] = nickname.web_emoji_map([])   # ชื่อเว็บ(ตัวเล็ก) → สี
 REGISTRY_DIRTY = True             # ทะเบียนกะ/เว็บ/แผนกในหน้าตั้งค่าระบบเปลี่ยน → โหลดใหม่รอบถัดไป
+# อีโมจิสีเว็บ "ทุกตัวที่เคยใช้" — ตอนแอดมินเปลี่ยนสี (🟡→🟧) ต้องยังรู้จักตัวเก่าเพื่อถอดออกจากชื่อ
+# ไม่งั้นบอทคิดว่า 🟡 เป็นส่วนหนึ่งของชื่อ แล้วแปะ 🟧 เพิ่มข้างหน้า → เห็น 2 อัน  (เก็บลง settings ให้รีสตาร์ทแล้วไม่ลืม)
+WEB_EMOJI_HISTORY: set[str] = set()
+WEB_EMOJI_HISTORY_KEY = "botlink_web_emoji_history"
+_web_emoji_history_loaded = False
+
+
+async def sync_web_emoji_history() -> None:
+    """รวมอีโมจิชุดปัจจุบันเข้าประวัติ และบันทึกลง settings เมื่อมีตัวใหม่"""
+    global _web_emoji_history_loaded
+    if not supabase:
+        return
+    if not _web_emoji_history_loaded:
+        try:
+            res = await sb(lambda: supabase.from_("settings").select("value").eq("key", WEB_EMOJI_HISTORY_KEY).execute())
+            raw = ((res.data or [{}])[0] or {}).get("value")
+            old = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or [])
+            WEB_EMOJI_HISTORY.update(str(x) for x in old if x)
+            _web_emoji_history_loaded = True
+        except Exception as e:
+            logger.warning(f"[WEB_NICK] โหลดประวัติอีโมจิไม่ได้: {e}")
+    before = set(WEB_EMOJI_HISTORY)
+    WEB_EMOJI_HISTORY.update(v for v in WEB_EMOJI.values() if v)
+    if WEB_EMOJI_HISTORY != before and _web_emoji_history_loaded:
+        try:
+            await sb(lambda: supabase.from_("settings").upsert(
+                {"key": WEB_EMOJI_HISTORY_KEY, "value": json.dumps(sorted(WEB_EMOJI_HISTORY), ensure_ascii=False)},
+                on_conflict="key").execute())
+            logger.info(f"[WEB_NICK] จำอีโมจิสีเว็บเพิ่ม: {''.join(sorted(WEB_EMOJI_HISTORY - before))}")
+        except Exception as e:
+            logger.warning(f"[WEB_NICK] บันทึกประวัติอีโมจิไม่ได้: {e}")
+
+
+def known_web_emojis() -> set[str]:
+    return nickname.all_web_emojis(WEB_EMOJI) | WEB_EMOJI_HISTORY
 
 
 async def load_registry_from_k36() -> None:
@@ -450,6 +485,7 @@ async def load_today_webs() -> None:
         res = await sb(lambda: supabase.from_("chatcount_settings").select("webs").eq("id", 1).execute())
         webs = ((res.data or [{}])[0] or {}).get("webs")
         WEB_EMOJI = nickname.web_emoji_map(webs)
+        await sync_web_emoji_history()
     except Exception as e:
         logger.warning(f"[WEB_NICK] โหลดสีเว็บไม่ได้ ใช้ค่าเดิม: {e}")
     now = get_thai_time()
@@ -875,7 +911,7 @@ class ActivityBot(discord.Client):
     def desired_nick(self, member: discord.Member) -> str | None:
         """ชื่อเล่นที่ควรเป็นตอนนี้ (None = ไม่ตั้งชื่อเล่น ใช้ชื่อบัญชี)"""
         did = str(member.id)
-        web_cur, base, brk_cur = nickname.parse_nick(member.nick, nickname.all_web_emojis(WEB_EMOJI),
+        web_cur, base, brk_cur = nickname.parse_nick(member.nick, known_web_emojis(),
                                                      all_break_emojis())
         base_text = base or member.global_name or member.name
 
