@@ -190,6 +190,15 @@ DEFAULT_WEB_EMOJI = {
 NICK_EMOJI_FALLBACK = {"🩷": "⭕", "🩵": "💙", "🩶": "🤍"}
 # สีที่บอทเคยใส่ในชื่อรุ่นก่อน → ยังต้องรู้จัก เพื่อเอาออกจากชื่อเก่าได้
 LEGACY_NICK_WEB_EMOJIS = {"💗"}
+# อีโมจิ "รูปทรงสี" ที่แอดมินมักเลือกเป็นสีเว็บ — ถือเป็นสีเว็บเสมอ (แม้ไม่อยู่ในชุดปัจจุบัน/ประวัติ)
+# เพื่อให้ถอดสีเก่าที่ค้างในชื่อออกได้ เช่น เปลี่ยน 🟧→🟡 ก่อนบอทเริ่มจำประวัติ (👑 🍀 ของพนักงานไม่อยู่ในชุดนี้)
+COLOR_SHAPE_EMOJIS = set(
+    "🔴🟠🟡🟢🔵🟣🟤⚫⚪🔘⭕"          # วงกลม
+    "🟥🟧🟨🟩🟦🟪🟫⬛⬜🔲🔳▪▫◾◽◼◻"  # สี่เหลี่ยม
+    "🔶🔷🔸🔹🔺🔻💠"                # ข้าวหลามตัด/สามเหลี่ยม
+    "❤🧡💛💚💙💜🖤🤍🤎💗💖💓💞💕❣🩷🩵🩶"  # หัวใจ
+    "⭐🌟✨💫🌕🌑🌙"                 # ดาว/ดวงจันทร์
+)
 
 VS16 = "\ufe0f"                    # ตัวแปรรูปอีโมจิ (⚫️ = ⚫ + VS16) — พิมพ์มาบ้างไม่มาบ้าง ต้องรับทั้งคู่
 
@@ -279,7 +288,7 @@ def web_emoji_map(webs) -> dict[str, str]:
 def all_web_emojis(web_map: dict[str, str]) -> set[str]:
     """สีเว็บทั้งหมดที่อาจอยู่ในชื่อ (รวมตัวเดิมก่อนแทน เช่น 🩷 — เพื่อให้ลบออกจากชื่อเก่าได้)"""
     return (set(web_map.values()) | set(DEFAULT_WEB_EMOJI.values()) | set(NICK_EMOJI_FALLBACK)
-            | set(NICK_EMOJI_FALLBACK.values()) | LEGACY_NICK_WEB_EMOJIS)
+            | set(NICK_EMOJI_FALLBACK.values()) | LEGACY_NICK_WEB_EMOJIS | COLOR_SHAPE_EMOJIS)
 
 
 def work_date(shift: str, now: datetime) -> str:
