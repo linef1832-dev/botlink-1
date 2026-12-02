@@ -1962,6 +1962,9 @@ async def start_telegram(on_activity):
     session = StringSession(session_str)
     client = TelegramClient(session, api_id, api_hash)
 
+    # กัน session ชนกันตอน deploy (Railway เปิดตัวใหม่ก่อนปิดตัวเก่า): รอให้ตัวเก่าปิด Telegram ก่อนค่อยล็อกอิน
+    # (ใช้ session เดียวจาก 2 ที่พร้อมกัน → Telegram เพิกถอน key ต้อง auth ใหม่)
+    await wait_for_other_instance()
     await client.start(phone=phone)
 
     saved = client.session.save()
@@ -2226,6 +2229,65 @@ async def bot_status_event(msg: str) -> None:
     await bot_status_write(True)
 
 
+async def wait_for_other_instance(max_wait: int = 240) -> None:
+    """ถ้ามี instance อื่นยังรายงานว่าออนไลน์ (heartbeat ไม่เกิน 100 วิ และ started ไม่ใช่ของเรา) → รอจนมันปิด"""
+    if not supabase:
+        return
+    waited = 0
+    told = False
+    while waited < max_wait:
+        try:
+            res = await sb(lambda: supabase.from_("settings").select("value").eq("key", BOT_STATUS_KEY).execute())
+            raw = ((res.data or [{}])[0] or {}).get("value")
+            st = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw or {})
+        except Exception:
+            return
+        if not st or st.get("online") is False or st.get("started") == _bot_started_at.isoformat():
+            return
+        try:
+            age = (get_thai_time() - datetime.fromisoformat(str(st.get("updated"))).astimezone(TH_TZ)).total_seconds()
+        except (TypeError, ValueError):
+            return
+        if age > 100:
+            return
+        if not told:
+            told = True
+            logger.info(f"[STATUS] มี instance เก่า (build {st.get('build')}) ยังออนไลน์ → รอให้ปิด Telegram ก่อน")
+            _bot_events.append({"t": get_thai_time().isoformat(), "msg": f"⏳ รอ instance เก่า (build {st.get('build') or '?'}) ปิดก่อน ค่อยต่อ Telegram"})
+        await asyncio.sleep(5)
+        waited += 5
+    logger.warning("[STATUS] รอ instance เก่านานเกินกำหนด → ต่อ Telegram เลย")
+
+
+_shutting_down = False
+
+
+async def graceful_shutdown(sig_name: str = "SIGTERM") -> None:
+    """Railway สั่งปิด (deploy ใหม่) → ตัด Telegram ทันที + บอก K36 ว่าออฟไลน์ ให้ตัวใหม่ต่อได้โดยไม่ชน"""
+    global _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+    logger.info(f"[STATUS] ได้รับ {sig_name} → ปิดบอทอย่างเรียบร้อย")
+    try:
+        if TG_CLIENT is not None:
+            await asyncio.wait_for(TG_CLIENT.disconnect(), timeout=8)
+    except Exception:
+        pass
+    try:
+        _bot_events.append({"t": get_thai_time().isoformat(), "msg": f"🛑 ปิดบอท ({sig_name}) — กำลัง deploy ตัวใหม่"})
+        await asyncio.wait_for(bot_status_write(False), timeout=8)
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(discord_bot.close(), timeout=8)
+    except Exception:
+        pass
+    for t in asyncio.all_tasks():
+        if t is not asyncio.current_task():
+            t.cancel()
+
+
 async def bot_status_heartbeat() -> None:
     while True:
         await asyncio.sleep(BOT_STATUS_EVERY)
@@ -2340,9 +2402,12 @@ async def start_telegram_with_reconnect(on_activity):
         except AuthKeyDuplicatedError:
             # Session ถูกใช้จาก 2 IP พร้อมกัน (Railway overlap) — รอให้ instance เก่าตายก่อน
             wait = 120
+            dup_count = globals().get("_dup_count", 0) + 1
+            globals()["_dup_count"] = dup_count
             await discord_bot.send_status(
-                f"🔴 **Telegram error** — `AuthKeyDuplicatedError` (session conflict)\n"
-                f"> รอ {wait}s ให้ instance เก่าตายก่อน..."
+                f"🔴 **Telegram error** — `AuthKeyDuplicatedError` (session conflict) ครั้งที่ {dup_count}\n"
+                + (f"> รอ {wait}s ให้ instance เก่าตายก่อน..." if dup_count < 3 else
+                   f"> ❌ ชนซ้ำ {dup_count} ครั้ง — Telegram น่าจะเพิกถอน session แล้ว ต้องล็อกอินใหม่: รัน `python bot/auth.py` แล้วใส่ TELEGRAM_SESSION ใหม่ใน Railway (ยังลองต่อทุก {wait}s)")
             )
             logger.error("AuthKeyDuplicatedError — waiting %ds for old instance to die...", wait)
             await asyncio.sleep(wait)
@@ -2404,6 +2469,13 @@ async def main():
     telegram_task = asyncio.create_task(start_telegram_with_reconnect(on_activity))
 
     tasks = [discord_task, telegram_task]
+    try:
+        import signal
+        loop = asyncio.get_running_loop()
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            loop.add_signal_handler(_sig, lambda n=_sig.name: asyncio.ensure_future(graceful_shutdown(n)))
+    except Exception as e:
+        logger.warning(f"[STATUS] ตั้ง signal handler ไม่ได้: {e}")
     if discord_token and chat_count is not None:
         tasks.append(asyncio.create_task(chat_count.run()))
     else:
