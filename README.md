@@ -11,9 +11,23 @@
 |---|---|
 | `bot/main.py` | ตัวหลัก: Telegram + Discord + บันทึกพัก + คำสั่ง `/status`, `/clear_break_messages` |
 | `bot/chat_count.py` | ระบบนับแชท |
-| `bot/nick.py` | ชื่อเล่นพนักงาน: สีเว็บวันนี้ (จากตารางหน้าที่ K36 — OD แสดงงานหลัก+งานรอง, ผู้สอนไม่มีสี) + อีโมจิพัก |
+| `bot/nick.py` | ชื่อเล่นพนักงาน: สีเว็บวันนี้ (จากตารางหน้าที่ K36 — แผนกที่เปิดงานรองแสดง 2 สี, ตั้งรวมแสดงทุกเว็บ) + อีโมจิพัก + ทะเบียนกะ/เว็บ/แผนก |
+| `bot/test_nick.py` | เทสทะเบียน + การหาเว็บ (`python bot/test_nick.py`) |
+| `sql/enable_realtime.sql` | เปิด Realtime ให้ตารางที่บอทฟัง (รันครั้งเดียว) |
 | `bot/auth.py` | รันครั้งเดียวเพื่อสร้าง `TELEGRAM_SESSION` (`python bot/auth.py`) |
 | `Dockerfile` + `railway.json` | deploy บน Railway |
+
+## กะ / เว็บ / แผนก มาจากหน้า "ตั้งค่าระบบ" ของ K36
+
+บอทไม่ฝังรายชื่อกะ เว็บ แผนก ไว้ในโค้ดแล้ว — อ่านจากตาราง `settings` (`shifts`, `open_time_*`, `close_time_*`, `team_list`, `departments`, `roster_tabs`)
+และสีเว็บจากหน้านับแชท (`chatcount_settings.webs`) เพิ่ม/ลบ/เปลี่ยนชื่อที่หน้าเว็บแล้วบอทตามเอง
+
+บอททำงาน "ตอนมีเหตุ" ไม่วนเช็ค:
+- แอดมินกดบันทึกในเว็บ → Supabase Realtime ส่งสัญญาณ → โหลดเฉพาะส่วนที่เปลี่ยน (ตาราง `settings` / `users` / `chatcount_settings`)
+- ถึงเวลาเปิด-ปิดกะ (ตามหน้าตั้งค่าระบบ) → ปรับสีชื่อเป็นตารางของกะถัดไป
+- สำรองทุก 5 นาที เผื่อสัญญาณหลุด (ตั้งที่ `WEB_NICK_SYNC_EVERY` / `DATA_POLL_EVERY` ใน `bot/main.py`)
+
+ครั้งแรกให้รัน `sql/enable_realtime.sql` ใน Supabase ถ้าตารางไหนยังไม่ได้เปิด Realtime
 
 ## Environment variables (ตั้งใน Railway → Variables)
 

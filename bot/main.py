@@ -404,15 +404,36 @@ def is_destination(channel_id) -> bool:
 # NICK_STATUS=0 → ปิดอีโมจิพัก / WEB_NICK=0 → ปิดสีเว็บ
 NICK_STATUS_ENABLED = os.environ.get("NICK_STATUS", "1").strip() != "0"
 WEB_NICK_ENABLED = os.environ.get("WEB_NICK", "1").strip() != "0"
-WEB_NICK_SYNC_EVERY = 15          # อ่านตารางหน้าที่จาก K36 ใหม่ทุกกี่วินาที (query เล็กมาก ไม่กี่แถว)
-                                  # ถ้า Realtime ของตาราง settings เปิดอยู่ → เปลี่ยนแทบทันทีที่แอดมินกดบันทึก
+# ปรับสีชื่อ "ตอนมีเหตุ" ไม่ใช่วนเช็ค: แอดมินกดบันทึกในเว็บ (Realtime ตาราง settings / users / chatcount_settings)
+# หรือถึงเวลาเปลี่ยนกะ (นาฬิกาปลุกจากเวลาเปิด-ปิดกะในหน้าตั้งค่าระบบ) — ตัวเลขนี้คือ "สำรอง" เผื่อสัญญาณหลุด
+WEB_NICK_SYNC_EVERY = 300         # วินาที (เดิม 15 = วนถามฐานข้อมูล 4 ครั้ง/นาที)
 # ถูก set เมื่อข้อมูลพนักงานเปลี่ยน → รอบปรับชื่อทำงานทันที (ไม่ต้องรอครบ 1 นาที)
 NICK_SYNC_NOW = asyncio.Event()
 NICK_RETRY_AFTER = 300            # เปลี่ยนชื่อไม่ได้ → รอกี่วินาทีค่อยลองใหม่
 # อีโมจิหน้าชื่อใส่ทุกกิจกรรม (รวมกิจกรรมที่ย้ายห้อง เช่น กินข้าว) ตามอีโมจิที่ตั้งในเว็บ
 
 WEB_EMOJI: dict[str, str] = nickname.web_emoji_map([])   # ชื่อเว็บ(ตัวเล็ก) → สี
-# discord_id → [เว็บงานหลัก, (เว็บงานรอง — OD)] ([] = ไม่มีสี: ไม่ได้จัดหน้าที่ / ไม่มีชื่อ / ผู้สอน)
+REGISTRY_DIRTY = True             # ทะเบียนกะ/เว็บ/แผนกในหน้าตั้งค่าระบบเปลี่ยน → โหลดใหม่รอบถัดไป
+
+
+async def load_registry_from_k36() -> None:
+    """ทะเบียนกะ / เว็บ / แผนก จากหน้า "ตั้งค่าระบบ" ของ K36 (ตาราง settings) — โหลดเฉพาะตอนมีการบันทึกใหม่"""
+    global REGISTRY_DIRTY
+    if not supabase:
+        return
+    try:
+        res = await sb(lambda: supabase.from_("settings").select("key, value")
+                       .or_("key.in.(" + ",".join(nickname.REGISTRY_KEYS) + "),key.like.open_time_*,key.like.close_time_*")
+                       .execute())
+    except Exception as e:
+        logger.warning(f"[REGISTRY] โหลดทะเบียนกะ/เว็บ/แผนกไม่ได้ ใช้ค่าเดิม: {e}")
+        return
+    rows = {r["key"]: r.get("value") for r in (res.data or [])}
+    reg = nickname.load_registry(rows)
+    nickname.set_registry(reg)
+    REGISTRY_DIRTY = False
+    logger.info(f"[REGISTRY] กะ {list(reg.shift_ids)} · เว็บ {len(reg.teams)} · แผนก {list(reg.depts)}")
+# discord_id → [เว็บงานหลัก, (งานรอง / เว็บอื่นที่ตั้งรวม)] ([] = ไม่มีสี: ไม่ได้จัดหน้าที่ / ไม่มีชื่อ)
 # ไม่มี key = ยังโหลดตารางไม่ได้ (เช่น เพิ่งเปิดบอท / ฐานข้อมูลล่ม) → ไม่แตะสีเดิม
 TODAY_WEB: dict[str, list[str]] = {}
 
@@ -422,12 +443,12 @@ async def load_today_webs() -> None:
     global WEB_EMOJI, TODAY_WEB
     if not supabase or not EMPLOYEES:
         return
+    if REGISTRY_DIRTY:
+        await load_registry_from_k36()
     try:
-        if chat_count is not None and chat_count.webs:
-            webs = chat_count.webs              # ระบบนับแชทโหลดไว้แล้ว (ทุก 15 วิ) → ใช้ร่วมกัน ไม่ต้อง query ซ้ำ
-        else:
-            res = await sb(lambda: supabase.from_("chatcount_settings").select("webs").eq("id", 1).execute())
-            webs = ((res.data or [{}])[0] or {}).get("webs")
+        # อ่านสดทุกครั้ง (รอบนี้มาเพราะมีคนกดบันทึก — ค่าที่ระบบนับแชทจำไว้อาจยังเก่า)
+        res = await sb(lambda: supabase.from_("chatcount_settings").select("webs").eq("id", 1).execute())
+        webs = ((res.data or [{}])[0] or {}).get("webs")
         WEB_EMOJI = nickname.web_emoji_map(webs)
     except Exception as e:
         logger.warning(f"[WEB_NICK] โหลดสีเว็บไม่ได้ ใช้ค่าเดิม: {e}")
@@ -946,7 +967,7 @@ class ActivityBot(discord.Client):
         return changed
 
     async def _nick_sync_loop(self):
-        """ทุก 15 วิ (หรือทันทีที่มีสัญญาณ): อ่านตารางหน้าที่ใหม่ แล้วปรับชื่อทุกคน
+        """ปรับชื่อทุกคนเมื่อมีเหตุ: แอดมินกดบันทึก (Realtime) / ถึงเวลาเปลี่ยนกะ / สำรองทุก 5 นาที
         (ข้ามวัน/เปลี่ยนกะ/แอดมินแก้หน้าที่ → ชื่อเปลี่ยนตามเอง)"""
         await asyncio.sleep(20)                         # รอโหลดพนักงาน + รายชื่อคนที่พักอยู่ก่อน
         NICK_SYNC_NOW.clear()                           # รอบแรกจะโหลดใหม่อยู่แล้ว
@@ -959,8 +980,11 @@ class ActivityBot(discord.Client):
                     logger.info(f"[NICK] ปรับชื่อ {n} คน (สีเว็บวันนี้ {sum(1 for v in TODAY_WEB.values() if v)} คน)")
             except Exception as e:
                 logger.warning(f"[NICK] sync error: {e}")
+            # รอ "เหตุ": แอดมินกดบันทึก (Realtime) / ถึงเวลาเปลี่ยนกะ / ครบเวลาสำรอง — อันไหนมาก่อน
             try:
-                await asyncio.wait_for(NICK_SYNC_NOW.wait(), timeout=WEB_NICK_SYNC_EVERY)
+                now = get_thai_time()
+                until_shift = (nickname.next_shift_boundary(now) - now).total_seconds() + 2
+                await asyncio.wait_for(NICK_SYNC_NOW.wait(), timeout=max(5, min(WEB_NICK_SYNC_EVERY, until_shift)))
                 await asyncio.sleep(1.5)                # แอดมินลากหลายคนติดกัน → รวบเป็นรอบเดียว
             except asyncio.TimeoutError:
                 pass
@@ -1731,17 +1755,20 @@ def start_background_sync() -> None:
 
 
 async def reload_all_data() -> None:
+    global REGISTRY_DIRTY
     await load_employees_from_supabase()
     await load_target_groups()
+    REGISTRY_DIRTY = True                       # เผื่อพลาดสัญญาณตอนหลุด → ทะเบียน/สีโหลดใหม่รอบถัดไป
+    NICK_SYNC_NOW.set()
 
 
-DATA_POLL_EVERY = 60      # วินาที
+DATA_POLL_EVERY = 300     # วินาที — สำรองเผื่อ Realtime หลุด (เดิม 60; ข้อมูลหลักมาทาง Realtime ตอนกดบันทึก)
 
 
 async def poll_data_forever() -> None:
-    """⏱️ กันเหนียว: รีโหลดพนักงาน+กลุ่มทุก 1 นาที "เสมอ" — แม้ Realtime ต่อได้แต่ไม่มี event วิ่งมา
+    """⏱️ กันเหนียว: รีโหลดพนักงาน+กลุ่ม+ทะเบียนทุก 5 นาที "เสมอ" — แม้ Realtime ต่อได้แต่ไม่มี event วิ่งมา
     (เช่น ตาราง users ยังไม่ถูก add เข้า publication supabase_realtime ฝั่ง K36)
-    ข้อมูลจะตามทันภายใน 1 นาทีโดยไม่ต้องรีสตาร์ทบอท (ถ้า Realtime ทำงาน จะเห็นทันทีเหมือนเดิม)
+    ข้อมูลจะตามทันภายใน 5 นาทีโดยไม่ต้องรีสตาร์ทบอท (ถ้า Realtime ทำงาน จะเห็นทันทีที่กดบันทึก)
     query เล็กมาก (พนักงาน ~150 แถว + กลุ่มไม่กี่แถว) จึงไม่หนักทั้งบอทและฐานข้อมูล"""
     while True:
         await asyncio.sleep(DATA_POLL_EVERY)
@@ -1752,6 +1779,22 @@ async def poll_data_forever() -> None:
 
 
 REALTIME_DOWN_LIMIT = 60   # หลุดนานเกินกี่วินาที (หลังไลบรารีลองต่อเองแล้ว) ถึงสร้าง connection ใหม่
+
+
+def _rt_key(args) -> str:
+    """ดึงค่า key ของแถวที่เปลี่ยนจาก payload ของ Realtime (รูปแบบต่างกันตามเวอร์ชันไลบรารี)"""
+    try:
+        p = args[0] if args else {}
+        if hasattr(p, "data"):
+            p = p.data
+        if isinstance(p, dict):
+            for k in ("record", "new", "old_record", "old"):
+                r = p.get(k) or (p.get("data") or {}).get(k)
+                if isinstance(r, dict) and r.get("key"):
+                    return str(r["key"])
+    except Exception:
+        pass
+    return str(args[:1])
 
 
 async def watch_realtime_forever() -> None:
@@ -1798,12 +1841,23 @@ async def watch_realtime_forever() -> None:
             # ตารางหน้าที่ (settings key duty_roster_*) เปลี่ยน → ปรับสีชื่อทันที
             # (ถ้าตาราง settings ไม่ได้เปิด Realtime ใน Supabase ก็ไม่เป็นไร — บอทเช็คเองทุก 15 วิอยู่แล้ว)
             def on_settings_change(*args, **_kw):
-                if "duty_roster_" in str(args[:1]):
+                global REGISTRY_DIRTY
+                key = _rt_key(args)
+                if key.startswith("duty_roster_"):
+                    loop.call_soon_threadsafe(NICK_SYNC_NOW.set)
+                elif key in nickname.REGISTRY_KEYS or key.startswith(("open_time_", "close_time_")):
+                    logger.info(f"[REGISTRY] Realtime: {key} เปลี่ยน → โหลดทะเบียนใหม่")
+                    REGISTRY_DIRTY = True
                     loop.call_soon_threadsafe(NICK_SYNC_NOW.set)
             await rt_client.channel("settings-changes").on_postgres_changes(
                 event="*", schema="public", table="settings", callback=on_settings_change,
             ).subscribe()
-            logger.info("[REALTIME] กำลัง watch ตาราง users + telegram_groups + settings(ตารางหน้าที่)...")
+            # สีเว็บ (หน้านับแชท → ตั้งค่าเว็บ) เปลี่ยน → ปรับสีชื่อทันที
+            await rt_client.channel("chatcount-changes").on_postgres_changes(
+                event="*", schema="public", table="chatcount_settings",
+                callback=lambda *_a, **_k: loop.call_soon_threadsafe(NICK_SYNC_NOW.set),
+            ).subscribe()
+            logger.info("[REALTIME] กำลัง watch users + telegram_groups + settings(ตารางหน้าที่/ทะเบียน) + chatcount_settings(สีเว็บ)")
             if not first:
                 await reload_all_data()          # ระหว่างหลุดอาจพลาด event ไป → โหลดใหม่ให้ทันข้อมูลล่าสุด
             first = False
