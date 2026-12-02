@@ -2016,6 +2016,10 @@ async def start_telegram(on_activity):
         await replay_missed_telegram(client)
     except Exception as e:
         logger.warning(f"[REPLAY] เก็บตกข้อความไม่สำเร็จ: {e}")
+        try:
+            await discord_bot.send_status(f"⚠️ เก็บตกข้อความไม่สำเร็จ: `{type(e).__name__}: {str(e)[:200]}`")
+        except Exception:
+            pass
 
     logger.info(f"[GROUPS] เริ่มฟัง {len(GROUPS_BY_CHAT)} กลุ่ม (จับคู่ด้วย chat_id)")
     if not LOG_UNKNOWN_GROUPS:
@@ -2121,6 +2125,10 @@ async def replay_missed_telegram(client) -> None:
     กันเคสพนักงานกด "กลับที่นั่ง" ตอน deploy/รีสตาร์ท แล้วบอทไม่รู้ → เตือนพักเกินเวลาซ้ำๆ ทั้งที่กลับแล้ว"""
     global _tg_last_seen
     if not supabase or not GROUPS_BY_CHAT:
+        try:
+            await discord_bot.send_status("⚠️ ไม่ได้เก็บตกข้อความ: ยังไม่มีรายชื่อกลุ่ม Telegram" if supabase else "⚠️ ไม่ได้เก็บตกข้อความ: ไม่มี Supabase")
+        except Exception:
+            pass
         return
     now = datetime.now(timezone.utc)
     since = None
@@ -2135,9 +2143,15 @@ async def replay_missed_telegram(client) -> None:
         logger.warning(f"[REPLAY] อ่านเวลาข้อความล่าสุดไม่ได้: {e}")
     if since is None:
         since = now - timedelta(minutes=REPLAY_DEFAULT_MINUTES)
-    elif now - since > timedelta(minutes=REPLAY_MAX_MINUTES):
-        logger.info(f"[REPLAY] บอทปิดนานกว่า {REPLAY_MAX_MINUTES} นาที → ไม่เก็บตก (ดูจาก break session ที่ค้างแทน)")
-        since = None
+    # คนที่ยังพักค้างอยู่ (โหลดจากฐานข้อมูล) → ย้อนไปถึงตอนเขาเริ่มพักด้วย เผื่อ "กลับที่นั่ง" ของเขาหลุดไปก่อนหน้านั้น
+    for info in OUT_INFO.values():
+        st = info.get("start")
+        if st is not None:
+            st_utc = st.astimezone(timezone.utc) if st.tzinfo else st.replace(tzinfo=timezone.utc)
+            if st_utc < since:
+                since = st_utc
+    if now - since > timedelta(minutes=REPLAY_MAX_MINUTES):
+        since = now - timedelta(minutes=REPLAY_MAX_MINUTES)
     msgs = []
     if since is not None:
         async def find_entity(chat_id: str):
