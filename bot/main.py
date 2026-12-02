@@ -2060,6 +2060,10 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
     if parsed:
         tid = parsed["telegram_id"]
         if replay:
+            # ข้อความเก็บตก: ถ้าในข้อความไม่มีเวลา ให้ใช้เวลาของข้อความ Telegram (ไม่ใช่เวลาตอนนี้)
+            if msg_dt is not None and not re.search(r"\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}", text):
+                a = msg_dt if msg_dt.tzinfo else msg_dt.replace(tzinfo=timezone.utc)
+                parsed["timestamp"] = a.astimezone(TG_TZ).strftime("%d/%m %H:%M:%S")
             cur = OUT_INFO.get(tid)
             cur_start = cur.get("start") if cur else None
             if cur_start is not None and msg_dt is not None:
