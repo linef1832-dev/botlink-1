@@ -114,5 +114,11 @@ check("old colour stripped", nick.parse_nick("🟡🍀 KWAN", known, set()), ("�
 check("rebuild single colour", nick.build_nick("🍀 KWAN", "🟧"), "🟧🍀 KWAN")
 check("without history → old colour stuck in name", nick.parse_nick("🟡🍀 KWAN", nick.all_web_emojis(web_now) - {"🟡"}, set())[1], "🟡🍀 KWAN")
 
+# สีเก่าที่ค้างก่อนบอทเริ่มจำ (🟧 ⭕) ต้องถอดได้จากชุดรูปทรงสี
+known2 = nick.all_web_emojis({"f168": "🟡"})
+check("stale orange square stripped", nick.parse_nick("🟡🟧🍀 KWAN", known2, set()), ("🟡🟧", "🍀 KWAN", ""))
+check("stale hollow circle stripped", nick.parse_nick("🟣⭕👑 TAPA", known2, set()), ("🟣⭕", "👑 TAPA", ""))
+check("personal emoji kept", nick.parse_nick("👑 POINT", known2, set()), ("", "👑 POINT", ""))
+
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
