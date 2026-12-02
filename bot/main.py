@@ -1979,44 +1979,19 @@ async def start_telegram(on_activity):
                     await log_unknown_chat(event, chat_id)
                 return
 
-            group_name = group["name"]
-
             text = event.message.text or ""
             sender = getattr(event.message.sender, "username", None) or getattr(event.message.sender, "first_name", "unknown") if event.message.sender else "unknown"
             logger.info(f"[Jun88] from {sender}: {text[:120]!r}")
-
-            # กลุ่มกะงาน → ข้าม ไม่ประมวลผล
-            # (ตัดฟีเจอร์เสียงขึ้นกะ + เตือนถ่ายรูปเช็คชื่อออกแล้ว)
-            if chat_id in SHIFT_CHAT_IDS:
-                return
-            # กลุ่มเช็คอินปกติ → parse และแจ้ง Discord
-            parsed = parse_message(text, group_name, chat_id)
-            if parsed is None and is_telegram_prewarn(text):
-                # บอทเช็คอินเตือน "เหลือเวลาไม่ถึง 1 นาที" → เตือนใน Discord พร้อมกันทันที
-                tid_match = TID_RE.search(text)
-                if tid_match:
-                    await telegram_prewarn(tid_match.group(1), text)
-                return
-            if parsed:
-                logger.info(f"[PARSE OK] id={parsed['telegram_id']} activity={parsed['activity']}")
-                await on_activity(parsed)
-            elif "รหัสผู้ใช้" in text:
-                # กรณีกลับที่นั่งล้มเหลวเพราะบอทเทเลแกรมรีเซท
-                is_failed_return = any(kw in text for kw in RETURN_KEYWORDS) and "ไม่มีกิจกรรม" in text
-                if is_failed_return:
-                    tid_match = TID_RE.search(text)
-                    if tid_match:
-                        tid = tid_match.group(1)
-                        emp = EMPLOYEES.get(tid)
-                        if emp:
-                            # ปิด break session ใน Supabase เสมอ ไม่ว่าจะอยู่ใน _currently_out หรือไม่
-                            # (กรณีบอท Telegram รีเซทข้ามตี 1 ทำให้ _currently_out ว่าง)
-                            async with person_lock(emp["name"]):
-                                await _handle_failed_return(tid, emp, group_name)
-                else:
-                    logger.warning(f"[PARSE FAIL] Has รหัสผู้ใช้ but parse failed. Full text: {text!r}")
+            handled = await handle_group_text(chat_id, group["name"], text)
+            await tg_mark_seen(getattr(event.message, "date", None), flush=handled)
         except Exception as e:
             logger.error(f"Error handling Telegram message: {e}")
+
+    # ข้อความที่พลาดไประหว่างบอทรีสตาร์ท/deploy (เช่น กด "กลับที่นั่ง" ตอนบอทปิดอยู่) → เก็บตกให้ก่อนเริ่มฟังของใหม่
+    try:
+        await replay_missed_telegram(client)
+    except Exception as e:
+        logger.warning(f"[REPLAY] เก็บตกข้อความไม่สำเร็จ: {e}")
 
     logger.info(f"[GROUPS] เริ่มฟัง {len(GROUPS_BY_CHAT)} กลุ่ม (จับคู่ด้วย chat_id)")
     if not LOG_UNKNOWN_GROUPS:
@@ -2030,6 +2005,143 @@ async def start_telegram(on_activity):
             await client.disconnect()
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# ประมวลผลข้อความในกลุ่มเช็คอิน (ใช้ทั้งข้อความสด และข้อความที่เก็บตกหลังรีสตาร์ท)
+# ---------------------------------------------------------------------------
+async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bool = False) -> bool:
+    """คืน True ถ้าข้อความนี้เป็นเช็คอิน/กลับที่นั่ง/เตือน ที่บอทสนใจ
+
+    replay=True = ข้อความเก่าที่พลาดไปตอนบอทปิดอยู่ → ทำเฉพาะที่ยังค้าง:
+      - "กลับที่นั่ง" เฉพาะคนที่ระบบยังจำว่าพักอยู่ (ไม่งั้นแปลว่าจัดการไปแล้วก่อนรีสตาร์ท)
+      - เช็คอินออก เฉพาะคนที่ยังไม่ได้อยู่ในรายชื่อคนพัก
+      - ไม่เตือนล่วงหน้าซ้ำ"""
+    # กลุ่มกะงาน → ข้าม ไม่ประมวลผล
+    if chat_id in SHIFT_CHAT_IDS:
+        return False
+    parsed = parse_message(text, group_name, chat_id)
+    if parsed is None and is_telegram_prewarn(text):
+        if replay:
+            return True
+        # บอทเช็คอินเตือน "เหลือเวลาไม่ถึง 1 นาที" → เตือนใน Discord พร้อมกันทันที
+        tid_match = TID_RE.search(text)
+        if tid_match:
+            await telegram_prewarn(tid_match.group(1), text)
+        return True
+    if parsed:
+        tid = parsed["telegram_id"]
+        if replay:
+            if parsed["is_return"] and tid not in _currently_out:
+                return True
+            if not parsed["is_return"] and tid in _currently_out:
+                return True
+            logger.info(f"[REPLAY] เก็บตก {parsed['activity']} ของ id={tid} ({parsed.get('timestamp')})")
+        else:
+            logger.info(f"[PARSE OK] id={tid} activity={parsed['activity']}")
+        await on_activity(parsed)
+        return True
+    if "รหัสผู้ใช้" in text:
+        # กรณีกลับที่นั่งล้มเหลวเพราะบอทเทเลแกรมรีเซท
+        is_failed_return = any(kw in text for kw in RETURN_KEYWORDS) and "ไม่มีกิจกรรม" in text
+        if is_failed_return:
+            tid_match = TID_RE.search(text)
+            if tid_match:
+                tid = tid_match.group(1)
+                emp = EMPLOYEES.get(tid)
+                if emp and (not replay or tid in _currently_out):
+                    # ปิด break session ใน Supabase เสมอ ไม่ว่าจะอยู่ใน _currently_out หรือไม่
+                    # (กรณีบอท Telegram รีเซทข้ามตี 1 ทำให้ _currently_out ว่าง)
+                    async with person_lock(emp["name"]):
+                        await _handle_failed_return(tid, emp, group_name)
+            return True
+        if not replay:
+            logger.warning(f"[PARSE FAIL] Has รหัสผู้ใช้ but parse failed. Full text: {text!r}")
+    return False
+
+
+# เวลาข้อความ Telegram ล่าสุดที่บอทเห็น (เก็บใน settings) → หลังรีสตาร์ทรู้ว่าต้องเก็บตกตั้งแต่เมื่อไหร่
+TG_LAST_SEEN_KEY = "botlink_tg_last_seen"
+REPLAY_MAX_MINUTES = 180          # เก็บตกย้อนหลังได้ไม่เกินกี่นาที (บอทปิดนานกว่านี้ = ถือว่าตกไปแล้ว)
+REPLAY_DEFAULT_MINUTES = 30       # ไม่รู้ว่าปิดตั้งแต่เมื่อไหร่ (ครั้งแรก) → ย้อนดูเท่านี้
+_tg_last_seen: datetime | None = None
+_tg_last_seen_saved = 0.0
+
+
+async def tg_mark_seen(dt, flush: bool = False) -> None:
+    """จำเวลาข้อความล่าสุด และบันทึกลง settings (ทันทีถ้าเป็นข้อความสำคัญ ไม่งั้นไม่ถี่กว่า 20 วิ)"""
+    global _tg_last_seen, _tg_last_seen_saved
+    if dt is None or not supabase:
+        return
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    if _tg_last_seen is None or dt > _tg_last_seen:
+        _tg_last_seen = dt
+    if not flush and time_module.time() - _tg_last_seen_saved < 20:
+        return
+    _tg_last_seen_saved = time_module.time()
+    val = _tg_last_seen.isoformat()
+    try:
+        await sb(lambda: supabase.from_("settings").upsert({"key": TG_LAST_SEEN_KEY, "value": val}, on_conflict="key").execute())
+    except Exception as e:
+        logger.warning(f"[REPLAY] บันทึกเวลาข้อความล่าสุดไม่ได้: {e}")
+
+
+async def replay_missed_telegram(client) -> None:
+    """ตอนเริ่มบอท: อ่านข้อความในกลุ่มเช็คอินที่เข้ามาระหว่างบอทปิดอยู่ แล้วทำต่อให้ (เรียงตามเวลา)
+    กันเคสพนักงานกด "กลับที่นั่ง" ตอน deploy/รีสตาร์ท แล้วบอทไม่รู้ → เตือนพักเกินเวลาซ้ำๆ ทั้งที่กลับแล้ว"""
+    global _tg_last_seen
+    if not supabase or not GROUPS_BY_CHAT:
+        return
+    now = datetime.now(timezone.utc)
+    since = None
+    try:
+        res = await sb(lambda: supabase.from_("settings").select("value").eq("key", TG_LAST_SEEN_KEY).execute())
+        raw = ((res.data or [{}])[0] or {}).get("value")
+        if raw:
+            since = datetime.fromisoformat(str(raw))
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=timezone.utc)
+    except Exception as e:
+        logger.warning(f"[REPLAY] อ่านเวลาข้อความล่าสุดไม่ได้: {e}")
+    if since is None:
+        since = now - timedelta(minutes=REPLAY_DEFAULT_MINUTES)
+    elif now - since > timedelta(minutes=REPLAY_MAX_MINUTES):
+        logger.info(f"[REPLAY] บอทปิดนานกว่า {REPLAY_MAX_MINUTES} นาที → ไม่เก็บตก (ดูจาก break session ที่ค้างแทน)")
+        since = None
+    msgs = []
+    if since is not None:
+        for chat_id, group in list(GROUPS_BY_CHAT.items()):
+            if chat_id in SHIFT_CHAT_IDS:
+                continue
+            entity = None
+            for cand in (int("-100" + chat_id), -int(chat_id), int(chat_id)):
+                try:
+                    entity = await client.get_input_entity(cand)
+                    break
+                except Exception:
+                    continue
+            if entity is None:
+                logger.warning(f"[REPLAY] หา entity ของกลุ่ม {group.get('name')} ({chat_id}) ไม่เจอ")
+                continue
+            try:
+                async for m in client.iter_messages(entity, offset_date=since, reverse=True, limit=300):
+                    if m.date and m.date > since and (m.text or ""):
+                        msgs.append((m.date, chat_id, group["name"], m.text))
+            except Exception as e:
+                logger.warning(f"[REPLAY] อ่านข้อความกลุ่ม {group.get('name')} ไม่ได้: {e}")
+        msgs.sort(key=lambda x: x[0])
+        done = 0
+        for dt, chat_id, gname, text in msgs:
+            try:
+                if await handle_group_text(chat_id, gname, text, replay=True):
+                    done += 1
+            except Exception as e:
+                logger.warning(f"[REPLAY] ประมวลผลข้อความเก่าไม่สำเร็จ: {e}")
+        logger.info(f"[REPLAY] เก็บตกตั้งแต่ {since.astimezone(TH_TZ):%H:%M:%S}: อ่าน {len(msgs)} ข้อความ · เกี่ยวข้อง {done}")
+    # ตั้งจุดเริ่มใหม่เป็น "ตอนนี้" เสมอ (ไม่ให้รีสตาร์ทรอบหน้าย้อนไปซ้ำ)
+    _tg_last_seen = None
+    await tg_mark_seen(now, flush=True)
 
 
 # ---------------------------------------------------------------------------
