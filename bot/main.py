@@ -1228,7 +1228,11 @@ class ActivityBot(discord.Client):
         return removed
 
     async def send_status(self, message: str):
-        """ส่งข้อความสถานะไปยัง DISCORD_STATUS_CHANNEL_ID ถ้ากำหนดไว้"""
+        """ส่งข้อความสถานะไปยัง DISCORD_STATUS_CHANNEL_ID ถ้ากำหนดไว้ + บันทึกลง K36 (settings.botlink_status)"""
+        try:
+            await bot_status_event(message)
+        except Exception:
+            pass
         if not STATUS_CHANNEL_ID:
             return
         try:
@@ -1804,6 +1808,7 @@ def start_background_sync() -> None:
     _bg_started = True
     spawn(watch_realtime_forever())
     spawn(poll_data_forever())
+    spawn(bot_status_heartbeat())
 
 
 async def reload_all_data() -> None:
@@ -1976,8 +1981,7 @@ async def start_telegram(on_activity):
     # โหลดพนักงานจาก Supabase K36
     await load_employees_from_supabase()
     await supabase_restore_open_breaks()
-    _build = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or os.environ.get("SOURCE_COMMIT") or "")[:7]
-    await discord_bot.send_status(f"🟢 **Bot online** — Telegram + Discord connected{f' · build `{_build}`' if _build else ''}")
+    await discord_bot.send_status(f"🟢 **Bot online** — Telegram + Discord connected{f' · build `{BOT_BUILD}`' if BOT_BUILD else ''}")
 
     # Realtime + poll สำรอง เริ่มครั้งเดียวตลอดอายุโปรแกรม
     # [FIX] เดิมสร้างใหม่ทุกครั้งที่ Telegram reconnect โดยไม่ปิดตัวเก่า → connection/poller ซ้อนกันเรื่อยๆ
@@ -2187,6 +2191,45 @@ async def replay_missed_telegram(client) -> None:
     # ตั้งจุดเริ่มใหม่เป็น "ตอนนี้" เสมอ (ไม่ให้รีสตาร์ทรอบหน้าย้อนไปซ้ำ)
     _tg_last_seen = None
     await tg_mark_seen(now, flush=True)
+
+
+# ---------------------------------------------------------------------------
+# สถานะบอทใน K36 — settings.botlink_status (หน้า บอท Discord อ่านแบบเรียลไทม์ ไม่ต้องเปิด Railway)
+#   {online, build, started, updated, events:[{t, msg}]}  · updated ขยับทุก BOT_STATUS_EVERY วิ (เกิน 3 นาที = ออฟไลน์)
+# ---------------------------------------------------------------------------
+BOT_STATUS_KEY = "botlink_status"
+BOT_STATUS_EVERY = 60
+BOT_BUILD = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or os.environ.get("SOURCE_COMMIT") or "")[:7]
+_bot_started_at = get_thai_time()
+_bot_events: list[dict] = []
+
+
+async def bot_status_write(online: bool = True) -> None:
+    if not supabase:
+        return
+    payload = {
+        "online": online, "build": BOT_BUILD,
+        "started": _bot_started_at.isoformat(), "updated": get_thai_time().isoformat(),
+        "events": _bot_events[-20:],
+    }
+    try:
+        await sb(lambda: supabase.from_("settings").upsert(
+            {"key": BOT_STATUS_KEY, "value": json.dumps(payload, ensure_ascii=False)}, on_conflict="key").execute())
+    except Exception as e:
+        logger.warning(f"[STATUS] บันทึกสถานะลง K36 ไม่ได้: {e}")
+
+
+async def bot_status_event(msg: str) -> None:
+    """จดเหตุการณ์ (ข้อความเดียวกับที่ส่งห้องสถานะ Discord) แล้วอัปเดตทันที"""
+    _bot_events.append({"t": get_thai_time().isoformat(), "msg": str(msg)[:400]})
+    del _bot_events[:-20]
+    await bot_status_write(True)
+
+
+async def bot_status_heartbeat() -> None:
+    while True:
+        await asyncio.sleep(BOT_STATUS_EVERY)
+        await bot_status_write(True)
 
 
 # ---------------------------------------------------------------------------
