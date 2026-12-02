@@ -2241,8 +2241,11 @@ async def bot_status_write(online: bool = True) -> None:
         "events": _bot_events[-20:],
     }
     try:
-        await sb(lambda: supabase.from_("settings").upsert(
-            {"key": BOT_STATUS_KEY, "value": json.dumps(payload, ensure_ascii=False)}, on_conflict="key").execute())
+        # timeout กันเขียนค้าง (ถ้า HTTP แฮงค์ heartbeat จะหยุดทั้งที่บอทยังทำงาน → K36 โชว์ "ไม่ตอบสนอง" ผิดๆ)
+        await asyncio.wait_for(sb(lambda: supabase.from_("settings").upsert(
+            {"key": BOT_STATUS_KEY, "value": json.dumps(payload, ensure_ascii=False)}, on_conflict="key").execute()), timeout=20)
+    except asyncio.TimeoutError:
+        logger.warning("[STATUS] บันทึกสถานะลง K36 ค้างเกิน 20 วิ → ข้ามรอบนี้")
     except Exception as e:
         logger.warning(f"[STATUS] บันทึกสถานะลง K36 ไม่ได้: {e}")
 
@@ -2316,7 +2319,10 @@ async def graceful_shutdown(sig_name: str = "SIGTERM") -> None:
 async def bot_status_heartbeat() -> None:
     while True:
         await asyncio.sleep(BOT_STATUS_EVERY)
-        await bot_status_write(True)
+        try:
+            await bot_status_write(True)
+        except Exception as e:
+            logger.warning(f"[STATUS] heartbeat error: {e}")
 
 
 # ---------------------------------------------------------------------------
