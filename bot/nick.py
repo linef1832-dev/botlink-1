@@ -269,8 +269,10 @@ def web_emoji_map(webs) -> dict[str, str]:
     """{ชื่อเว็บตัวเล็ก: สี} — ค่าจากเว็บ K36 (chatcount_settings.webs) ทับค่าเริ่มต้น"""
     out = {k.lower(): v for k, v in DEFAULT_WEB_EMOJI.items()}
     for w in webs or []:
-        if isinstance(w, dict) and w.get("name") and str(w.get("emoji") or "").strip():
-            out[str(w["name"]).strip().lower()] = str(w["emoji"]).strip()
+        if isinstance(w, dict) and w.get("name"):
+            # เว็บที่ตั้งไว้ในหน้านับแชท ใช้ค่านั้นเสมอ — เว้นว่าง = ไม่ใส่สี (ไม่เติมค่าเริ่มต้นกลับ)
+            out[str(w["name"]).strip().lower()] = str(w.get("emoji") or "").strip()
+    out = {k: v for k, v in out.items() if v}
     return {k: NICK_EMOJI_FALLBACK.get(v, v) for k, v in out.items()}
 
 

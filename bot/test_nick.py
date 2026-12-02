@@ -102,5 +102,10 @@ check("not in roster → no colour", out["d3"], [])
 out2 = nick.resolve_today_webs(emps, {"duty_roster_AM_2026-12-02_กะเช้า": json.dumps(roster_am)}, n3)
 check("trainer not rostered → no colour", out2["d2"], [])
 
+m = nick.web_emoji_map([{"name": "Jun88", "emoji": ""}, {"name": "NEWWEB", "emoji": "🟢"}])
+check("cleared emoji → no colour", m.get("jun88"), None)
+check("new web emoji", m.get("newweb"), "🟢")
+check("unlisted web keeps default", m.get("pg688"), "🟣")
+
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
