@@ -2016,6 +2016,10 @@ async def start_telegram(on_activity):
         await replay_missed_telegram(client)
     except Exception as e:
         logger.warning(f"[REPLAY] เก็บตกข้อความไม่สำเร็จ: {e}")
+        try:
+            await discord_bot.send_status(f"⚠️ เก็บตกข้อความไม่สำเร็จ: `{type(e).__name__}: {str(e)[:200]}`")
+        except Exception:
+            pass
 
     logger.info(f"[GROUPS] เริ่มฟัง {len(GROUPS_BY_CHAT)} กลุ่ม (จับคู่ด้วย chat_id)")
     if not LOG_UNKNOWN_GROUPS:
@@ -2034,7 +2038,7 @@ async def start_telegram(on_activity):
 # ---------------------------------------------------------------------------
 # ประมวลผลข้อความในกลุ่มเช็คอิน (ใช้ทั้งข้อความสด และข้อความที่เก็บตกหลังรีสตาร์ท)
 # ---------------------------------------------------------------------------
-async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bool = False) -> bool:
+async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bool = False, msg_dt=None) -> bool:
     """คืน True ถ้าข้อความนี้เป็นเช็คอิน/กลับที่นั่ง/เตือน ที่บอทสนใจ
 
     replay=True = ข้อความเก่าที่พลาดไปตอนบอทปิดอยู่ → ทำเฉพาะที่ยังค้าง:
@@ -2056,6 +2060,17 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
     if parsed:
         tid = parsed["telegram_id"]
         if replay:
+            # ข้อความเก็บตก: ถ้าในข้อความไม่มีเวลา ให้ใช้เวลาของข้อความ Telegram (ไม่ใช่เวลาตอนนี้)
+            if msg_dt is not None and not re.search(r"\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}", text):
+                a = msg_dt if msg_dt.tzinfo else msg_dt.replace(tzinfo=timezone.utc)
+                parsed["timestamp"] = a.astimezone(TG_TZ).strftime("%d/%m %H:%M:%S")
+            cur = OUT_INFO.get(tid)
+            cur_start = cur.get("start") if cur else None
+            if cur_start is not None and msg_dt is not None:
+                a = msg_dt if msg_dt.tzinfo else msg_dt.replace(tzinfo=timezone.utc)
+                b = cur_start if cur_start.tzinfo else cur_start.replace(tzinfo=TH_TZ)
+                if a <= b:
+                    return True          # ข้อความเก่ากว่าการพักรอบปัจจุบัน (เป็นของรอบก่อน) → ไม่เกี่ยวแล้ว
             if parsed["is_return"] and tid not in _currently_out:
                 return True
             if not parsed["is_return"]:
@@ -2121,6 +2136,10 @@ async def replay_missed_telegram(client) -> None:
     กันเคสพนักงานกด "กลับที่นั่ง" ตอน deploy/รีสตาร์ท แล้วบอทไม่รู้ → เตือนพักเกินเวลาซ้ำๆ ทั้งที่กลับแล้ว"""
     global _tg_last_seen
     if not supabase or not GROUPS_BY_CHAT:
+        try:
+            await discord_bot.send_status("⚠️ ไม่ได้เก็บตกข้อความ: ยังไม่มีรายชื่อกลุ่ม Telegram" if supabase else "⚠️ ไม่ได้เก็บตกข้อความ: ไม่มี Supabase")
+        except Exception:
+            pass
         return
     now = datetime.now(timezone.utc)
     since = None
@@ -2135,9 +2154,15 @@ async def replay_missed_telegram(client) -> None:
         logger.warning(f"[REPLAY] อ่านเวลาข้อความล่าสุดไม่ได้: {e}")
     if since is None:
         since = now - timedelta(minutes=REPLAY_DEFAULT_MINUTES)
-    elif now - since > timedelta(minutes=REPLAY_MAX_MINUTES):
-        logger.info(f"[REPLAY] บอทปิดนานกว่า {REPLAY_MAX_MINUTES} นาที → ไม่เก็บตก (ดูจาก break session ที่ค้างแทน)")
-        since = None
+    # คนที่ยังพักค้างอยู่ (โหลดจากฐานข้อมูล) → ย้อนไปถึงตอนเขาเริ่มพักด้วย เผื่อ "กลับที่นั่ง" ของเขาหลุดไปก่อนหน้านั้น
+    for info in OUT_INFO.values():
+        st = info.get("start")
+        if st is not None:
+            st_utc = st.astimezone(timezone.utc) if st.tzinfo else st.replace(tzinfo=timezone.utc)
+            if st_utc < since:
+                since = st_utc
+    if now - since > timedelta(minutes=REPLAY_MAX_MINUTES):
+        since = now - timedelta(minutes=REPLAY_MAX_MINUTES)
     msgs = []
     if since is not None:
         async def find_entity(chat_id: str):
@@ -2177,7 +2202,7 @@ async def replay_missed_telegram(client) -> None:
         for dt, chat_id, gname, text in msgs:
             try:
                 before = dict(_currently_out)
-                if await handle_group_text(chat_id, gname, text, replay=True):
+                if await handle_group_text(chat_id, gname, text, replay=True, msg_dt=dt):
                     done += 1
                     for tid in set(before) ^ set(_currently_out):
                         nm = EMPLOYEES.get(tid, {}).get("name", tid)
