@@ -2,7 +2,7 @@
 
     🟣👑 LAYLA        ← วันนี้ทำเว็บ PG688 (สีม่วง)
     🚽🟣👑 LAYLA      ← กำลังไปห้องน้ำ
-    🟣🟠👑 KAI        ← OD: งานหลัก PG688 + งานรอง F168 (แผนกอื่นใช้สีงานหลักสีเดียว)
+    🟣🟠👑 KAI        ← งานหลัก PG688 + งานรอง F168 (แผนกที่เปิดงานรอง) หรือดูหลายเว็บ (ตั้งรวม)
 
 - สีเว็บอยู่หน้าชื่อ → Discord เรียงรายชื่อตามตัวอักษร คนเว็บเดียวกันเลยอยู่ติดกัน
 - อีโมจิพักอยู่ "หน้าสุด" → เห็นทันทีแม้ชื่อยาวจนถูกตัดเป็น "..." (ถ้าไว้ท้ายชื่อจะโดนตัดหาย)
@@ -13,14 +13,170 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timedelta
 
 NICK_MAX = 32                      # Discord จำกัดชื่อเล่นไม่เกิน 32 ตัวอักษร (นับแบบ UTF-16)
-DUTY_SHIFTS = ("กะเช้า", "กะกลาง", "กะดึก")
-DAY_SHIFTS = ("กะเช้า", "กะกลาง")  # กะกลางวัน — ใช้วันที่ตามปฏิทิน (เหมือนเว็บ K36)
-# เวลาทำงานของแต่ละกะ (ชั่วโมงเริ่ม, ชั่วโมงจบ) — ตรงกับชื่อกลุ่ม Telegram / เว็บ K36
-SHIFT_HOURS = {"กะเช้า": (8, 20), "กะกลาง": (12, 24), "กะดึก": (20, 8)}
-MULTI_WEB_DEPTS = {"OD"}            # แผนกที่แสดงสีงานรองต่อจากงานหลัก (แผนกอื่นใช้สีงานหลักอย่างเดียว)
+
+# ---------------------------------------------------------------------------
+# ทะเบียนกะ / เว็บ / แผนก — อ่านจากหน้า "ตั้งค่าระบบ" ของ K36 (ตาราง settings) ไม่ฝังในโค้ดอีก
+#   settings.shifts        = [{id, label, short, order, color, icon, active}]
+#   settings.open_time_<suffix> / close_time_<suffix>  = "HH:MM" (suffix = id ตัด "กะ" หน้า)
+#   settings.team_list     = [{name, system}]
+#   settings.departments   = [{id, label, kind: ops|trainer|other, mode: am|od, family, multi, perm, order}]
+#   settings.roster_tabs   = [{label, dept, hide, secondary, multi}]   (หน้าจัดหน้าที่ใหม่)
+# ค่าด้านล่างเป็น "ค่าเริ่มต้น" ใช้เฉพาะตอนยังโหลดทะเบียนไม่ได้ (เพิ่งเปิดบอท / ฐานข้อมูลล่ม)
+# ---------------------------------------------------------------------------
+REGISTRY_KEYS = ("shifts", "team_list", "departments", "roster_tabs")
+
+_DEFAULT_SHIFTS = [
+    {"id": "กะเช้า", "open": "08:00", "close": "20:00"},
+    {"id": "กะกลาง", "open": "12:00", "close": "00:00"},
+    {"id": "กะดึก", "open": "20:00", "close": "08:00"},
+]
+_DEFAULT_DEPTS = [
+    {"id": "AM", "label": "AM", "kind": "ops", "mode": "am", "family": "AM", "order": 1},
+    {"id": "OD", "label": "OD", "kind": "ops", "mode": "od", "family": "OD", "order": 2},
+    {"id": "AMQL", "label": "ผู้สอน AM", "kind": "trainer", "mode": "am", "family": "AM", "order": 3},
+    {"id": "ODQL", "label": "ผู้สอน OD", "kind": "trainer", "mode": "od", "family": "OD", "order": 4},
+]
+DEPT_LEGACY_ALIAS = {"TRAINER": "AMQL", "TRAINER_AM": "AMQL", "TRAINER_OD": "ODQL"}   # ชื่อเก่า → รหัสในทะเบียน
+
+
+def _to_min(v) -> int | None:
+    """'HH:MM' → นาทีตั้งแต่เที่ยงคืน (None = ไม่ได้ตั้ง)"""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})", str(v or ""))
+    return int(m.group(1)) * 60 + int(m.group(2)) if m else None
+
+
+def _json(v, default):
+    if isinstance(v, (list, dict)):
+        return v
+    try:
+        out = json.loads(v) if isinstance(v, str) and v.strip() else None
+    except (TypeError, ValueError):
+        out = None
+    return out if isinstance(out, type(default)) else default
+
+
+class Registry:
+    """ทะเบียนที่บอทใช้ตัดสินใจ — สร้างจากแถวในตาราง settings (ดู load_registry)"""
+
+    def __init__(self, shifts: list[dict], depts: list[dict], teams: list[str], tabs: list[dict]):
+        self.shifts: list[dict] = shifts            # [{id, open, close (นาที), night}] เรียงตาม order
+        self.depts: dict[str, dict] = {d["id"]: d for d in depts}
+        self.teams: list[str] = teams
+        self.tabs: list[dict] = tabs
+
+    # ---- กะ ----
+    @property
+    def shift_ids(self) -> tuple[str, ...]:
+        return tuple(s["id"] for s in self.shifts)
+
+    def shift(self, sid: str) -> dict | None:
+        for s in self.shifts:
+            if s["id"] == sid:
+                return s
+        return None
+
+    def shift_hours(self, sid: str) -> tuple[int, int]:
+        """(ชั่วโมงเริ่ม, ชั่วโมงจบ) — ใช้ต่อกับโค้ดเดิม"""
+        s = self.shift(sid)
+        if not s or s["open"] is None or s["close"] is None:
+            return (0, 24)
+        return (s["open"] // 60, s["close"] // 60 or 24)
+
+    def is_night(self, sid: str) -> bool:
+        s = self.shift(sid)
+        return bool(s and s["night"])
+
+    def boundaries(self) -> set[int]:
+        """นาทีที่มีกะเริ่ม/จบ — ใช้ตั้งนาฬิกาปลุกให้ปรับสีตอนเปลี่ยนกะ"""
+        out = set()
+        for s in self.shifts:
+            for k in ("open", "close"):
+                if s[k] is not None:
+                    out.add(s[k] % 1440)
+        return out
+
+    # ---- แผนก ----
+    def dept(self, code: str) -> dict | None:
+        return self.depts.get(code)
+
+    @property
+    def default_dept(self) -> str:
+        for d in self.depts.values():
+            if d["kind"] == "ops":
+                return d["id"]
+        return next(iter(self.depts), "AM")
+
+    def norm_dept(self, code: str) -> str:
+        """รหัสแผนกตามทะเบียน (รับชื่อเก่า TRAINER / ว่าง / ตัวเล็ก)"""
+        c = (code or "").strip()
+        if not c:
+            return self.default_dept
+        if c in self.depts:
+            return c
+        c2 = DEPT_LEGACY_ALIAS.get(c.upper(), c.upper())
+        if c2 in self.depts:
+            return c2
+        for d in self.depts.values():
+            if d["id"].upper() == c.upper():
+                return d["id"]
+        return c
+
+    def is_trainer(self, code: str) -> bool:
+        d = self.dept(self.norm_dept(code))
+        if d:
+            return d["kind"] == "trainer"
+        return code.strip().upper().startswith("TRAINER") if code else False
+
+    def with_secondary(self, code: str) -> bool:
+        """แผนกนี้โชว์สีงานรองไหม: แท็บในหน้าจัดหน้าที่ใหม่เปิด "งานรอง" หรือทะเบียนตั้งรูปแบบ OD"""
+        c = self.norm_dept(code)
+        for t in self.tabs:
+            if str(t.get("dept") or "") == c and "secondary" in t:
+                return bool(t.get("secondary")) and not t.get("multi")
+        d = self.dept(c)
+        return bool(d and d.get("mode") == "od")
+
+
+def _norm_shift(raw: dict, rows: dict) -> dict | None:
+    sid = str((raw or {}).get("id") or "").strip()
+    if not sid or raw.get("active") is False:
+        return None
+    suf = sid[2:] if sid.startswith("กะ") else sid
+    o = _to_min(rows.get(f"open_time_{suf}", raw.get("open")))
+    c = _to_min(rows.get(f"close_time_{suf}", raw.get("close")))
+    night = (c <= o) if (o is not None and c is not None) else ("ดึก" in sid)
+    return {"id": sid, "open": o, "close": c, "night": night, "order": raw.get("order") or 0}
+
+
+def load_registry(rows: dict | None) -> Registry:
+    """สร้างทะเบียนจาก {key: value} ของตาราง settings — key ไหนไม่มี/พัง ใช้ค่าเริ่มต้นของส่วนนั้น"""
+    rows = rows or {}
+    shifts_raw = _json(rows.get("shifts"), [])
+    if not shifts_raw:
+        shifts_raw = [dict(s) for s in _DEFAULT_SHIFTS]
+        for k in rows:                                   # กะที่มีแค่ open_time_ (ระบบเก่า)
+            if k.startswith("open_time_") and not any(s["id"] == "กะ" + k[10:] for s in shifts_raw):
+                shifts_raw.append({"id": "กะ" + k[10:]})
+    shifts = [x for x in (_norm_shift(s, rows) for s in shifts_raw if isinstance(s, dict)) if x]
+    shifts.sort(key=lambda s: (s["order"] or 0))
+    depts_raw = _json(rows.get("departments"), []) or [dict(d) for d in _DEFAULT_DEPTS]
+    depts = []
+    for d in depts_raw:
+        if isinstance(d, dict) and str(d.get("id") or "").strip():
+            depts.append({"id": str(d["id"]).strip(), "label": d.get("label") or d["id"],
+                          "kind": d.get("kind") or "ops", "mode": d.get("mode") or "am",
+                          "family": d.get("family") or d["id"], "order": d.get("order") or 0})
+    depts.sort(key=lambda d: d["order"])
+    teams_raw = _json(rows.get("team_list"), [])
+    teams = [str(t.get("name") if isinstance(t, dict) else t).strip() for t in teams_raw]
+    teams = [t for t in teams if t] or list(DEFAULT_WEB_EMOJI)
+    tabs = [t for t in _json(rows.get("roster_tabs"), []) if isinstance(t, dict)]
+    return Registry(shifts, depts, teams, tabs)
+
 
 # สีประจำเว็บ (ค่าเริ่มต้นเดียวกับหน้าเว็บ K36) — ถ้าตั้งไว้ในเว็บ K36 หน้านับแชท จะใช้ค่าจากเว็บแทน
 DEFAULT_WEB_EMOJI = {
@@ -36,6 +192,15 @@ NICK_EMOJI_FALLBACK = {"🩷": "⭕", "🩵": "💙", "🩶": "🤍"}
 LEGACY_NICK_WEB_EMOJIS = {"💗"}
 
 VS16 = "\ufe0f"                    # ตัวแปรรูปอีโมจิ (⚫️ = ⚫ + VS16) — พิมพ์มาบ้างไม่มาบ้าง ต้องรับทั้งคู่
+
+REG: Registry = load_registry({})          # ค่าเริ่มต้น — main.py จะแทนด้วยทะเบียนจริงเมื่อโหลดได้
+
+
+def set_registry(reg: Registry) -> None:
+    global REG
+    REG = reg
+
+
 
 
 def u16len(s: str) -> int:
@@ -116,29 +281,34 @@ def all_web_emojis(web_map: dict[str, str]) -> set[str]:
 
 
 def work_date(shift: str, now: datetime) -> str:
-    """วันที่ของตารางหน้าที่ที่ "กำลังทำอยู่ตอนนี้" (กฎเดียวกับเว็บ K36: กะดึกก่อน 08:00 = ตารางของเมื่อวาน)"""
+    """วันที่ของตารางหน้าที่ที่ "กำลังทำอยู่ตอนนี้" (กฎเดียวกับเว็บ K36: กะข้ามคืนก่อนเวลาเลิกงาน = ตารางของเมื่อวาน)"""
     d = now
-    if shift not in DAY_SHIFTS and now.hour < 8:
-        d = now - timedelta(days=1)
+    s = REG.shift(shift)
+    if s and s["night"]:
+        close = s["close"] if s["close"] is not None else 8 * 60
+        if now.hour * 60 + now.minute < close:
+            d = now - timedelta(days=1)
     return d.strftime("%Y-%m-%d")
 
 
 def duty_dept(dept: str) -> str:
-    d = (dept or "").strip() or "AM"
-    return "AMQL" if d == "TRAINER" else d
+    """รหัสแผนกที่ใช้เป็นชื่อตารางหน้าที่ (ตามทะเบียนแผนกของ K36)"""
+    return REG.norm_dept(dept)
 
 
 def is_trainer_dept(dept: str) -> bool:
-    """ผู้สอน (AMQL / ODQL / TRAINER...) — ไม่ได้ทำเว็บ จึงไม่ใส่สีเว็บ (กฎเดียวกับเว็บ K36)"""
-    d = duty_dept(dept)
-    return d in ("AMQL", "ODQL") or d.startswith("TRAINER")
+    """ผู้สอน (แผนกประเภท trainer ในทะเบียน) — ไม่ได้ทำเว็บ จึงไม่ใส่สีเว็บ เว้นแต่ถูกจัดลงตารางของแผนกตัวเอง"""
+    return REG.is_trainer(dept)
 
 
 def shift_active(shift: str, now: datetime) -> bool:
-    """ตอนนี้อยู่ในเวลาทำงานของกะนี้ไหม"""
-    start, end = SHIFT_HOURS.get(shift, (0, 24))
-    h = now.hour
-    return start <= h < end if start < end else (h >= start or h < end)
+    """ตอนนี้อยู่ในเวลาทำงานของกะนี้ไหม (เวลาเปิด-ปิดจากหน้าตั้งค่าระบบ)"""
+    s = REG.shift(shift)
+    if not s or s["open"] is None or s["close"] is None:
+        return True
+    m = now.hour * 60 + now.minute
+    o, c = s["open"], s["close"] % 1440
+    return o <= m < c if o < c else (m >= o or m < c)
 
 
 def _roster_key(emp: dict, shift: str, now: datetime) -> str:
@@ -149,38 +319,54 @@ def roster_keys(emp: dict, now: datetime) -> list[str]:
     """key ในตาราง settings ของตารางหน้าที่ที่คนนี้อาจอยู่ เรียงตามลำดับที่ควรเชื่อ:
         1) กะที่ "กำลังทำงานอยู่ตอนนี้" (คนสลับกะ/ถูกดึงข้ามกะก็เจอ)
         2) กะประจำของตัวเอง (เผื่อเข้าห้องก่อนเวลากะเริ่ม)
-    [FIX] ไม่ดูกะที่เลิกไปแล้ว/ยังไม่เริ่มของคนอื่น — เดิมไปเจอตารางของกะ/วันอื่นแล้วใส่สีผิด"""
+    ไม่ดูกะที่เลิกไปแล้ว/ยังไม่เริ่มของคนอื่น — เคยไปเจอตารางของกะ/วันอื่นแล้วใส่สีผิด"""
     own = (emp.get("allowed_shift") or "").strip()
-    shifts = [s for s in DUTY_SHIFTS if shift_active(s, now) or s == own]
+    all_shifts = list(REG.shift_ids)
+    shifts = [s for s in all_shifts if shift_active(s, now) or s == own]
     if not shifts:
-        shifts = list(DUTY_SHIFTS)
+        shifts = all_shifts
     shifts.sort(key=lambda s: (not shift_active(s, now), s != own))
     return [_roster_key(emp, s, now) for s in shifts]
 
 
+def next_shift_boundary(now: datetime) -> datetime:
+    """เวลาถัดไปที่มีกะเริ่ม/จบ (ใช้ตั้งนาฬิกาปลุกให้ปรับสีชื่อ โดยไม่ต้องวนเช็ค)"""
+    cur = now.hour * 60 + now.minute
+    cands = sorted(REG.boundaries()) or [0]
+    for b in cands:
+        if b > cur:
+            return now.replace(hour=b // 60, minute=b % 60, second=0, microsecond=0)
+    b = cands[0]
+    return (now + timedelta(days=1)).replace(hour=b // 60, minute=b % 60, second=0, microsecond=0)
+
 
 def find_teams(roster: dict, username: str, with_secondary: bool = False) -> list[str]:
-    """หาว่าคนนี้อยู่เว็บไหน → [งานหลัก] หรือ [งานหลัก, งานรอง] (ถ้า with_secondary และงานรองเป็นคนละเว็บ)
+    """หาว่าคนนี้อยู่เว็บไหน → [เว็บทุกช่องที่มีชื่อ (ตั้งรวม = หลายช่อง), (+ งานรอง ถ้า with_secondary)]
     ไม่เจอคืน []"""
     want = (username or "").strip().lower()
+    teams: list[str] = []
+    secs: list[str] = []
     for team, members in (roster or {}).items():
         for u in members or []:
             name = str((u or {}).get("username") or "")
             if name and "ขาดคน" not in name and name.strip().lower() == want:
-                teams = [str(team)]
+                if str(team) not in teams:
+                    teams.append(str(team))
                 sec = str((u or {}).get("secondary_team") or "").strip()
-                if with_secondary and sec and sec.lower() != str(team).lower():
-                    teams.append(sec)
-                return teams
-    return []
+                if with_secondary and sec and sec not in secs:
+                    secs.append(sec)
+    for sec in secs:
+        if sec.lower() not in [t.lower() for t in teams]:
+            teams.append(sec)
+    return teams
 
 
 def resolve_today_webs(employees: dict, rows: dict[str, str], now: datetime,
                        sources: dict[str, str] | None = None) -> dict[str, list[str]]:
-    """{discord_id: [เว็บงานหลัก, (เว็บงานรอง — เฉพาะ OD)] หรือ [] = ไม่มีสี}
+    """{discord_id: [เว็บงานหลัก, (เว็บงานรอง / เว็บอื่นที่ตั้งรวม)] หรือ [] = ไม่มีสี}
 
     กฎ: มีชื่อในตารางหน้าที่ของกะที่กำลังทำงาน (หรือกะประจำ) → ใส่สีเว็บนั้น
-        ไม่มีชื่อ / ยังไม่ได้จัดหน้าที่ / ตารางถูกลบ / เป็นผู้สอน → ไม่มีสี
+        ไม่มีชื่อ / ยังไม่ได้จัดหน้าที่ / ตารางถูกลบ → ไม่มีสี (ผู้สอนก็มีสีได้ ถ้าถูกจัดลงตารางของแผนกตัวเอง)
     employees = EMPLOYEES จาก main.py / rows = {key: value(JSON)} จากตาราง settings
     sources = (ถ้าส่ง dict มา) จะใส่ {discord_id: key ของตารางที่เจอชื่อ} ไว้ดูใน log ว่าเอาสีมาจากตารางไหน"""
     parsed: dict[str, dict | None] = {}
@@ -194,10 +380,7 @@ def resolve_today_webs(employees: dict, rows: dict[str, str], now: datetime,
         did = str(emp.get("discord_id") or "")
         if not did or out.get(did):
             continue                            # Discord ID ซ้ำกับคนก่อนหน้าที่เจอเว็บแล้ว → ไม่ทับ (main.py เตือนใน log)
-        if is_trainer_dept(emp.get("department", "")):
-            out[did] = []                       # ผู้สอนไม่ทำเว็บ → ไม่มีสีเว็บ
-            continue
-        with_sec = duty_dept(emp.get("department", "")) in MULTI_WEB_DEPTS
+        with_sec = REG.with_secondary(emp.get("department", ""))
         teams, src = [], ""
         for k in roster_keys(emp, now):
             r = parsed.get(k)
