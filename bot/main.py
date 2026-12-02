@@ -682,6 +682,22 @@ async def supabase_open_break(staff_name: str, activity: str, timestamp_str: str
             logger.error(f"[{table}] supabase_open_break error: {e}")
 
 
+async def _break_logged(staff_name: str, timestamp_str: str | None) -> bool:
+    """มี record การพักของคนนี้ที่เริ่มเวลานี้อยู่แล้วไหม (ใช้กันลงซ้ำตอนเก็บตกข้อความหลังรีสตาร์ท)"""
+    if not supabase:
+        return False
+    start = parse_telegram_timestamp(timestamp_str)
+    if not start:
+        return False
+    try:
+        res = await sb(lambda: supabase.from_(BREAK_TABLES[0]).select("id")
+                       .eq("staff_name", staff_name).eq("break_start", start.isoformat()).limit(1).execute())
+        return bool(res.data)
+    except Exception as e:
+        logger.warning(f"[REPLAY] เช็ค record พักไม่ได้: {e}")
+        return True          # เช็คไม่ได้ → ไม่เสี่ยงลงซ้ำ
+
+
 async def supabase_close_break(staff_name: str, timestamp_str: str | None = None) -> None:
     """ปิด break_end ให้ record ที่ยังเปิดอยู่ของคนนี้ ในทุกตารางใน BREAK_TABLES"""
     if not supabase:
@@ -2034,8 +2050,13 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
         if replay:
             if parsed["is_return"] and tid not in _currently_out:
                 return True
-            if not parsed["is_return"] and tid in _currently_out:
-                return True
+            if not parsed["is_return"]:
+                if tid in _currently_out:
+                    return True
+                emp = EMPLOYEES.get(tid)
+                # เคยบันทึกการพักรอบนี้ไปแล้วก่อนรีสตาร์ท (เวลาเริ่มตรงกัน) → ไม่ลงซ้ำ
+                if emp and await _break_logged(emp["name"], parsed.get("timestamp")):
+                    return True
             logger.info(f"[REPLAY] เก็บตก {parsed['activity']} ของ id={tid} ({parsed.get('timestamp')})")
         else:
             logger.info(f"[PARSE OK] id={tid} activity={parsed['activity']}")
@@ -2063,7 +2084,7 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
 # เวลาข้อความ Telegram ล่าสุดที่บอทเห็น (เก็บใน settings) → หลังรีสตาร์ทรู้ว่าต้องเก็บตกตั้งแต่เมื่อไหร่
 TG_LAST_SEEN_KEY = "botlink_tg_last_seen"
 REPLAY_MAX_MINUTES = 180          # เก็บตกย้อนหลังได้ไม่เกินกี่นาที (บอทปิดนานกว่านี้ = ถือว่าตกไปแล้ว)
-REPLAY_DEFAULT_MINUTES = 30       # ไม่รู้ว่าปิดตั้งแต่เมื่อไหร่ (ครั้งแรก) → ย้อนดูเท่านี้
+REPLAY_DEFAULT_MINUTES = 120      # ไม่รู้ว่าปิดตั้งแต่เมื่อไหร่ (ครั้งแรก) → ย้อนดูเท่านี้ (ปลอดภัย เพราะเช็คกับฐานข้อมูลก่อนทำซ้ำ)
 _tg_last_seen: datetime | None = None
 _tg_last_seen_saved = 0.0
 
