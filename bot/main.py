@@ -1976,7 +1976,8 @@ async def start_telegram(on_activity):
     # โหลดพนักงานจาก Supabase K36
     await load_employees_from_supabase()
     await supabase_restore_open_breaks()
-    await discord_bot.send_status("🟢 **Bot online** — Telegram + Discord connected")
+    _build = (os.environ.get("RAILWAY_GIT_COMMIT_SHA") or os.environ.get("SOURCE_COMMIT") or "")[:7]
+    await discord_bot.send_status(f"🟢 **Bot online** — Telegram + Discord connected{f' · build `{_build}`' if _build else ''}")
 
     # Realtime + poll สำรอง เริ่มครั้งเดียวตลอดอายุโปรแกรม
     # [FIX] เดิมสร้างใหม่ทุกครั้งที่ Telegram reconnect โดยไม่ปิดตัวเก่า → connection/poller ซ้อนกันเรื่อยๆ
@@ -2165,13 +2166,24 @@ async def replay_missed_telegram(client) -> None:
                 logger.warning(f"[REPLAY] อ่านข้อความกลุ่ม {group.get('name')} ไม่ได้: {e}")
         msgs.sort(key=lambda x: x[0])
         done = 0
+        replayed: list[str] = []
         for dt, chat_id, gname, text in msgs:
             try:
+                before = dict(_currently_out)
                 if await handle_group_text(chat_id, gname, text, replay=True):
                     done += 1
+                    for tid in set(before) ^ set(_currently_out):
+                        nm = EMPLOYEES.get(tid, {}).get("name", tid)
+                        replayed.append(f"• {nm} {'กลับที่นั่ง' if tid in before else 'ออกพัก'} ({dt.astimezone(TH_TZ):%H:%M})")
             except Exception as e:
                 logger.warning(f"[REPLAY] ประมวลผลข้อความเก่าไม่สำเร็จ: {e}")
         logger.info(f"[REPLAY] เก็บตกตั้งแต่ {since.astimezone(TH_TZ):%H:%M:%S}: อ่าน {len(msgs)} ข้อความ · เกี่ยวข้อง {done}")
+        # รายงานในห้องสถานะบอท (ดูได้โดยไม่ต้องเปิด Railway)
+        try:
+            await discord_bot.send_status(f"🔁 เก็บตกข้อความระหว่างรีสตาร์ท ตั้งแต่ {since.astimezone(TH_TZ):%H:%M}: อ่าน {len(msgs)} · ทำต่อ {done}"
+                                          + ("\n" + "\n".join(replayed[:10]) if replayed else ""))
+        except Exception:
+            pass
     # ตั้งจุดเริ่มใหม่เป็น "ตอนนี้" เสมอ (ไม่ให้รีสตาร์ทรอบหน้าย้อนไปซ้ำ)
     _tg_last_seen = None
     await tg_mark_seen(now, flush=True)
