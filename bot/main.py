@@ -2038,7 +2038,7 @@ async def start_telegram(on_activity):
 # ---------------------------------------------------------------------------
 # ประมวลผลข้อความในกลุ่มเช็คอิน (ใช้ทั้งข้อความสด และข้อความที่เก็บตกหลังรีสตาร์ท)
 # ---------------------------------------------------------------------------
-async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bool = False) -> bool:
+async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bool = False, msg_dt=None) -> bool:
     """คืน True ถ้าข้อความนี้เป็นเช็คอิน/กลับที่นั่ง/เตือน ที่บอทสนใจ
 
     replay=True = ข้อความเก่าที่พลาดไปตอนบอทปิดอยู่ → ทำเฉพาะที่ยังค้าง:
@@ -2060,6 +2060,13 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
     if parsed:
         tid = parsed["telegram_id"]
         if replay:
+            cur = OUT_INFO.get(tid)
+            cur_start = cur.get("start") if cur else None
+            if cur_start is not None and msg_dt is not None:
+                a = msg_dt if msg_dt.tzinfo else msg_dt.replace(tzinfo=timezone.utc)
+                b = cur_start if cur_start.tzinfo else cur_start.replace(tzinfo=TH_TZ)
+                if a <= b:
+                    return True          # ข้อความเก่ากว่าการพักรอบปัจจุบัน (เป็นของรอบก่อน) → ไม่เกี่ยวแล้ว
             if parsed["is_return"] and tid not in _currently_out:
                 return True
             if not parsed["is_return"]:
@@ -2191,7 +2198,7 @@ async def replay_missed_telegram(client) -> None:
         for dt, chat_id, gname, text in msgs:
             try:
                 before = dict(_currently_out)
-                if await handle_group_text(chat_id, gname, text, replay=True):
+                if await handle_group_text(chat_id, gname, text, replay=True, msg_dt=dt):
                     done += 1
                     for tid in set(before) ^ set(_currently_out):
                         nm = EMPLOYEES.get(tid, {}).get("name", tid)
