@@ -2132,23 +2132,35 @@ async def replay_missed_telegram(client) -> None:
         since = None
     msgs = []
     if since is not None:
+        async def find_entity(chat_id: str):
+            for cand in (int("-100" + chat_id), -int(chat_id), int(chat_id)):
+                try:
+                    return await client.get_input_entity(cand)
+                except Exception:
+                    continue
+            return None
+        dialogs_loaded = False
         for chat_id, group in list(GROUPS_BY_CHAT.items()):
             if chat_id in SHIFT_CHAT_IDS:
                 continue
-            entity = None
-            for cand in (int("-100" + chat_id), -int(chat_id), int(chat_id)):
+            entity = await find_entity(chat_id)
+            if entity is None and not dialogs_loaded:
+                # session ยังไม่รู้จักกลุ่ม (เพิ่งเปิด/เปลี่ยนเครื่อง) → โหลดรายชื่อแชทให้รู้จักก่อน แล้วลองใหม่
+                dialogs_loaded = True
                 try:
-                    entity = await client.get_input_entity(cand)
-                    break
-                except Exception:
-                    continue
+                    await client.get_dialogs(limit=300)
+                except Exception as e:
+                    logger.warning(f"[REPLAY] โหลดรายชื่อแชทไม่ได้: {e}")
+                entity = await find_entity(chat_id)
             if entity is None:
                 logger.warning(f"[REPLAY] หา entity ของกลุ่ม {group.get('name')} ({chat_id}) ไม่เจอ")
                 continue
             try:
+                n0 = len(msgs)
                 async for m in client.iter_messages(entity, offset_date=since, reverse=True, limit=300):
                     if m.date and m.date > since and (m.text or ""):
                         msgs.append((m.date, chat_id, group["name"], m.text))
+                logger.info(f"[REPLAY] {group.get('name')}: {len(msgs) - n0} ข้อความหลัง {since.astimezone(TH_TZ):%H:%M:%S}")
             except Exception as e:
                 logger.warning(f"[REPLAY] อ่านข้อความกลุ่ม {group.get('name')} ไม่ได้: {e}")
         msgs.sort(key=lambda x: x[0])
