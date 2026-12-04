@@ -102,8 +102,24 @@ def _is_day_row(row: list) -> int:
     เพราะหัวตารางบางแท็บมีเลขอื่นปนอยู่ก่อน (เช่น ODOL เขียน 26 ไว้ที่ช่อง "เข้ากะ")
     """
     def num(v):
-        t = _txt(v)
-        return int(t) if t.isdigit() else None
+        """เลขวันในไฟล์จริงมาได้หลายแบบ — จำนวนเต็ม ทศนิยม (1.0) ข้อความ ("1", "1 ")
+        หรือเป็นค่าวันที่ทั้งก้อนที่จัดรูปแบบให้โชว์แค่เลขวัน"""
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, (datetime, date)):
+            return v.day
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float):
+            return int(v) if float(v).is_integer() else None
+        t = _txt(v).replace(",", "")
+        if t.isdigit():
+            return int(t)
+        try:
+            f = float(t)
+            return int(f) if f.is_integer() else None
+        except ValueError:
+            return None
 
     for i, v in enumerate(row):
         if num(v) != 1:
@@ -165,7 +181,11 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
                 day_col = c
                 break
         if day_col < 0:
-            why.append(f"{ws.title}: เจอหัวแถว {hdr_i + 1} แต่ไม่เจอแถวเลขวัน 1-31")
+            peek = []
+            for i in range(max(0, hdr_i - 2), min(len(rows), hdr_i + 4)):
+                vals = [_txt(c) for c in rows[i][:14]]
+                peek.append(f"แถว{i + 1}[" + ",".join(v[:6] for v in vals) + "]")
+            why.append(f"{ws.title}: เจอหัวแถว {hdr_i + 1} แต่ไม่เจอแถวเลขวัน · " + " ".join(peek))
             continue
         tabs.append(ws.title)
 
@@ -178,6 +198,8 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
             nm = _txt(row[name_col]).upper()
             if not nm or nm == "0/0" or nm.replace(".", "").isdigit():
                 continue
+            if any(w in _NAME_HDR for w in _words(row[name_col])):
+                continue                        # แถวหัวซ้ำ (ชื่อ / 姓名) ไม่ใช่คน
             got: dict[int, str] = {}
             for d in range(1, 32):
                 j = day_col + d - 1
