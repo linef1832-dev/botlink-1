@@ -34,6 +34,7 @@ logger = logging.getLogger("bot.leavesync")
 TH_TZ = timezone(timedelta(hours=7))
 
 SETTING_PREFIX = "leave_sheet_"       # + YYYY-MM
+STATUS_PREFIX = "leave_sheet_status_" # + YYYY-MM — ผลรอบล่าสุด ให้หน้าเว็บอ่านไปแสดง
 SYNC_EVERY = 300                      # วินาที
 MONTHS_AHEAD = 1                      # ซิงก์เดือนนี้ + เดือนหน้า (ถ้ามีลิงก์)
 HTTP_TIMEOUT = 60
@@ -250,6 +251,17 @@ class LeaveSync:
         except Exception:
             pass                                # log พังไม่ควรทำให้การซิงก์ล้ม
 
+    async def _status(self, ym: str, out: dict, extra: dict | None = None) -> None:
+        """เขียนผลรอบล่าสุดลง settings ให้หน้า K36 อ่านไปแสดงได้ว่าซิงก์ไปถึงไหน ติดอะไร"""
+        body = {"at": datetime.now(TH_TZ).strftime("%Y-%m-%d %H:%M"), **{k: v for k, v in out.items() if k != "month"}}
+        if extra:
+            body.update(extra)
+        try:
+            await self.sb(lambda: self.db.from_("settings").upsert(
+                {"key": STATUS_PREFIX + ym, "value": json.dumps(body, ensure_ascii=False)}, on_conflict="key").execute())
+        except Exception as e:
+            logger.warning(f"[LEAVE] เขียนสถานะไม่ได้: {e}")
+
     async def sync_month(self, ym: str) -> dict:
         out = {"month": ym, "add": 0, "edit": 0, "del": 0, "skip": "", "people": 0, "mode": ""}
         url, add_only = await self._link(ym)
@@ -257,21 +269,24 @@ class LeaveSync:
             out["mode"] = "เติมอย่างเดียว"
         if not url:
             out["skip"] = "ไม่มีลิงก์"
-            return out
+            return out                          # ไม่เขียนสถานะ เดือนที่ไม่ได้ตั้งใจซิงก์
         try:
             data = await asyncio.to_thread(fetch_workbook, url)
             people, tabs, months = await asyncio.to_thread(parse_workbook, data)
         except Exception as e:
             self._warn_once(f"fetch:{ym}:{e}", f"[LEAVE] {ym} อ่านชีตไม่ได้: {e}")
             out["skip"] = f"อ่านชีตไม่ได้: {e}"
+            await self._status(ym, out)
             return out
         if not tabs:
             out["skip"] = "ไม่เจอแท็บตารางวันหยุด"
             self._warn_once(f"notab:{ym}", f"[LEAVE] {ym} {out['skip']}")
+            await self._status(ym, out)
             return out
         if months and ym not in months:
             out["skip"] = f"ชื่อแท็บเป็นเดือน {months[0]} ไม่ใช่ {ym}"
             self._warn_once(f"mon:{ym}:{months[0]}", f"[LEAVE] {out['skip']} — ไม่ซิงก์")
+            await self._status(ym, out, {"tabs": tabs})
             return out
 
         users = await self._users()
@@ -329,6 +344,7 @@ class LeaveSync:
         if len(dels) >= BRAKE_MIN_ROWS and base and len(dels) > base * BRAKE_RATIO:
             out["skip"] = f"เบรก: จะลบ {len(dels)} จาก {base} รายการ ({len(dels)/base:.0%})"
             logger.error(f"[LEAVE] {ym} {out['skip']} — ไม่เขียนอะไรเลย ตรวจชีตด่วน")
+            await self._status(ym, out, {"tabs": tabs, "sheet_people": len(people), "missing": len(missing)})
             return out
 
         for have, uid, nm, d in dels:
@@ -350,6 +366,8 @@ class LeaveSync:
                 await self._log("เพิ่มวันหยุด (ชีต)", uid, nm, f"{ym}-{d:02d}")
             out["add"] = len(adds)
         out["people"] = len(seen_uid)
+        await self._status(ym, out, {"tabs": tabs, "sheet_people": len(people), "missing": len(missing),
+                                     "missing_names": sorted(missing)[:20]})
         return out
 
     def months_to_sync(self) -> list[str]:
@@ -369,6 +387,11 @@ class LeaveSync:
                 r = await self.sync_month(ym)
             except Exception as e:
                 logger.error(f"[LEAVE] {ym} ซิงก์ล้ม: {e}")
+                try:
+                    await self._status(ym, {"add": 0, "edit": 0, "del": 0, "people": 0, "mode": "",
+                                            "skip": f"ซิงก์ล้ม: {e}"})
+                except Exception:
+                    pass
                 continue
             if r["add"] or r["edit"] or r["del"]:
                 logger.info(f"[LEAVE] {ym} เพิ่ม {r['add']} แก้ {r['edit']} ลบ {r['del']} ({r['people']} คน){' · ' + r['mode'] if r['mode'] else ''}")
