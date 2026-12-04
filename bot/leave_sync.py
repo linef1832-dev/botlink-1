@@ -341,7 +341,13 @@ class LeaveSync:
             self._warn_once(f"notab:{ym}", f"[LEAVE] {ym} {out['skip']} · {why}")
             await self._status(ym, out, {"why": why[:10]})
             return out
-        if months and ym not in months:
+        if not months:
+            # ไม่มีแท็บไหนบอกเดือนเลย = ยืนยันไม่ได้ว่าไฟล์นี้ใช่เดือนนี้จริง → ไม่แตะ
+            out["skip"] = "อ่านเดือนจากชื่อแท็บไม่ได้ (ต้องมีแท็บชื่อขึ้นต้นว่า เดือนMM/YYYY)"
+            self._warn_once(f"nomon:{ym}:{tabs}", f"[LEAVE] {ym} {out['skip']} — ไม่ซิงก์")
+            await self._status(ym, out, {"tabs": tabs})
+            return out
+        if ym not in months:
             out["skip"] = f"ชื่อแท็บเป็นเดือน {months[0]} ไม่ใช่ {ym}"
             self._warn_once(f"mon:{ym}:{months[0]}", f"[LEAVE] {out['skip']} — ไม่ซิงก์")
             await self._status(ym, out, {"tabs": tabs})
