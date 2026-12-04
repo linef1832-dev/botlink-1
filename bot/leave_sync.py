@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import logging
 import re
 import urllib.request
@@ -213,11 +214,23 @@ class LeaveSync:
             self._warn_once("dup:" + ",".join(sorted(dup)), f"[LEAVE] K36 มีชื่อซ้ำ ข้ามไป: {sorted(dup)}")
         return out
 
-    async def _link(self, ym: str) -> str:
+    async def _link(self, ym: str) -> tuple[str, bool]:
+        """คืน (ลิงก์, เติมอย่างเดียว)
+
+        ค่าที่เก็บรองรับ 2 แบบ — ข้อความลิงก์เฉย ๆ (ของเดิม) หรือ JSON
+        {"url": "...", "add_only": true} ตอนติ๊ก "เติมอย่างเดียว" ในหน้าเว็บ
+        """
         res = await self.sb(lambda: self.db.from_("settings").select("value")
                             .eq("key", SETTING_PREFIX + ym).limit(1).execute())
         rows = (res.data or []) if res else []
-        return _txt(rows[0].get("value")) if rows else ""
+        raw = _txt(rows[0].get("value")) if rows else ""
+        if raw.startswith("{"):
+            try:
+                o = json.loads(raw)
+                return _txt(o.get("url")), bool(o.get("add_only"))
+            except Exception:
+                return "", False
+        return raw, False
 
     async def _current(self, ym: str) -> list[dict]:
         y, m = int(ym[:4]), int(ym[5:7])
@@ -238,8 +251,10 @@ class LeaveSync:
             pass                                # log พังไม่ควรทำให้การซิงก์ล้ม
 
     async def sync_month(self, ym: str) -> dict:
-        out = {"month": ym, "add": 0, "edit": 0, "del": 0, "skip": "", "people": 0}
-        url = await self._link(ym)
+        out = {"month": ym, "add": 0, "edit": 0, "del": 0, "skip": "", "people": 0, "mode": ""}
+        url, add_only = await self._link(ym)
+        if add_only:
+            out["mode"] = "เติมอย่างเดียว"
         if not url:
             out["skip"] = "ไม่มีลิงก์"
             return out
@@ -303,8 +318,8 @@ class LeaveSync:
                     adds.append((uid, nm, d, want))
                 elif want and have and _txt(have.get("reason")).upper() != want:
                     edits.append((have, uid, nm, d, want))
-                elif not want and have:
-                    dels.append((have, uid, nm, d))
+                elif not want and have and not add_only:
+                    dels.append((have, uid, nm, d))     # โหมดเติมอย่างเดียว = ไม่ลบอะไรเลย
         if missing:
             self._warn_once(f"miss:{ym}:{len(missing)}",
                             f"[LEAVE] {ym} หาชื่อใน K36 ไม่เจอ {len(missing)} คน (ข้ามไป): {sorted(missing)[:10]}")
@@ -356,7 +371,7 @@ class LeaveSync:
                 logger.error(f"[LEAVE] {ym} ซิงก์ล้ม: {e}")
                 continue
             if r["add"] or r["edit"] or r["del"]:
-                logger.info(f"[LEAVE] {ym} เพิ่ม {r['add']} แก้ {r['edit']} ลบ {r['del']} ({r['people']} คน)")
+                logger.info(f"[LEAVE] {ym} เพิ่ม {r['add']} แก้ {r['edit']} ลบ {r['del']} ({r['people']} คน){' · ' + r['mode'] if r['mode'] else ''}")
 
     async def run(self) -> None:
         await asyncio.sleep(20)                 # ให้บอทตั้งตัวก่อน
