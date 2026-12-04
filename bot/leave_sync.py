@@ -49,11 +49,28 @@ BRAKE_RATIO = 0.30                    # ลบเกิน 30% ของรา�
 _NAME_HDR = ("ชื่อ", "姓名")
 _DEPT_HDR = ("แผนก", "部门")
 _ROLE_HDR = ("ตำแหน่ง", "职位")
+HDR_SCAN_ROWS = 20                    # หาหัวตารางในกี่แถวแรก
 
 
 # ---------------------------------------------------------------- ตัวช่วยเล็ก ๆ
 def _txt(v) -> str:
     return "" if v is None else str(v).strip()
+
+
+def _words(v) -> list[str]:
+    """ข้อความในช่องหนึ่ง แยกเป็นคำ ๆ — ช่องหัวตารางของจริงมักมีหลายบรรทัดในช่องเดียว
+    เช่น "ชื่อ\n姓名" หรือมีช่องว่าง/อักขระมองไม่เห็นปนมา"""
+    t = _txt(v).replace("\u200b", "").replace("\xa0", " ")
+    out = []
+    for part in re.split(r"[\n\r/|]+", t):
+        w = part.strip().replace(" ", "")
+        if w:
+            out.append(w)
+    return out
+
+
+def _has(row: list, want: tuple) -> bool:
+    return any(w in want for c in row for w in _words(c))
 
 
 def sheet_id_of(url: str) -> str:
@@ -105,39 +122,42 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
     """
     import openpyxl                            # นำเข้าตรงนี้ ให้โมดูลนี้โหลดได้แม้ยังไม่ติดตั้ง
 
-    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+    # ไม่ใช้ read_only เพราะไฟล์ที่ Google ส่งออกมามักประกาศขอบเขตตารางไม่ตรง
+    # แล้วโหมดนั้นจะคืนแถวมาไม่ครบ · ไฟล์ขนาดนี้ (ไม่กี่ร้อยแถว) โหมดปกติเร็วพออยู่แล้ว
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=False, data_only=True)
     people: dict[str, dict[int, str]] = {}
     clash: list[str] = []
     tabs: list[str] = []
     months: list[str] = []
+    why: list[str] = []                         # แท็บไหนไม่ผ่านเพราะอะไร — ใช้บอกในสถานะ
 
     for ws in wb.worksheets:
         mo = month_of_tab(ws.title)
         if mo:
             months.append(mo)
         rows = []
-        for i, r in enumerate(ws.iter_rows(min_row=1, max_row=14, values_only=True)):
+        for i, r in enumerate(ws.iter_rows(min_row=1, max_row=HDR_SCAN_ROWS, values_only=True)):
             rows.append(list(r))
-        name_col = dept_ok = role_ok = None
+        name_col = None
         hdr_i = -1
         for i, r in enumerate(rows):
-            cells = [_txt(c) for c in r]
-            nc = next((j for j, c in enumerate(cells) if c in _NAME_HDR), None)
+            nc = next((j for j, c in enumerate(r) if any(w in _NAME_HDR for w in _words(c))), None)
             if nc is None:
                 continue
-            if any(c in _DEPT_HDR for c in cells) and any(c in _ROLE_HDR for c in cells):
+            if _has(r, _DEPT_HDR) and _has(r, _ROLE_HDR):
                 name_col, hdr_i = nc, i
-                dept_ok = role_ok = True
                 break
         if name_col is None:
+            why.append(f"{ws.title}: ไม่เจอหัว ชื่อ+แผนก+ตำแหน่ง")
             continue                            # ไม่ใช่ตารางวันหยุด (เช่น แท็บ "(จำนวนคน)")
         day_col = -1
-        for i in range(max(0, hdr_i - 1), min(len(rows), hdr_i + 3)):
+        for i in range(max(0, hdr_i - 2), min(len(rows), hdr_i + 4)):
             c = _is_day_row(rows[i])
             if c >= 0:
                 day_col = c
                 break
         if day_col < 0:
+            why.append(f"{ws.title}: เจอหัวแถว {hdr_i + 1} แต่ไม่เจอแถวเลขวัน 1-31")
             continue
         tabs.append(ws.title)
 
@@ -170,7 +190,7 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
         people[nm] = {d: c for d, c in people[nm].items() if c}
     if clash:
         logger.warning(f"[LEAVE] ชื่อซ้ำและข้อมูลขัดกัน {len(clash)} จุด (ข้ามวันนั้น): {clash[:8]}")
-    return people, tabs, months
+    return people, tabs, months, why
 
 
 def fetch_workbook(url: str) -> bytes:
@@ -272,7 +292,7 @@ class LeaveSync:
             return out                          # ไม่เขียนสถานะ เดือนที่ไม่ได้ตั้งใจซิงก์
         try:
             data = await asyncio.to_thread(fetch_workbook, url)
-            people, tabs, months = await asyncio.to_thread(parse_workbook, data)
+            people, tabs, months, why = await asyncio.to_thread(parse_workbook, data)
         except Exception as e:
             self._warn_once(f"fetch:{ym}:{e}", f"[LEAVE] {ym} อ่านชีตไม่ได้: {e}")
             out["skip"] = f"อ่านชีตไม่ได้: {e}"
@@ -280,8 +300,8 @@ class LeaveSync:
             return out
         if not tabs:
             out["skip"] = "ไม่เจอแท็บตารางวันหยุด"
-            self._warn_once(f"notab:{ym}", f"[LEAVE] {ym} {out['skip']}")
-            await self._status(ym, out)
+            self._warn_once(f"notab:{ym}", f"[LEAVE] {ym} {out['skip']} · {why}")
+            await self._status(ym, out, {"why": why[:10]})
             return out
         if months and ym not in months:
             out["skip"] = f"ชื่อแท็บเป็นเดือน {months[0]} ไม่ใช่ {ym}"
