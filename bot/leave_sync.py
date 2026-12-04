@@ -215,8 +215,9 @@ class LeaveSync:
 
     async def _link(self, ym: str) -> str:
         res = await self.sb(lambda: self.db.from_("settings").select("value")
-                            .eq("key", SETTING_PREFIX + ym).maybe_single().execute())
-        return _txt((res.data or {}).get("value")) if res and res.data else ""
+                            .eq("key", SETTING_PREFIX + ym).limit(1).execute())
+        rows = (res.data or []) if res else []
+        return _txt(rows[0].get("value")) if rows else ""
 
     async def _current(self, ym: str) -> list[dict]:
         y, m = int(ym[:4]), int(ym[5:7])
@@ -265,6 +266,7 @@ class LeaveSync:
 
         # ของเดิมใน K36 เฉพาะรหัสที่เราดูแล → {(user_id, วันที่): แถว}
         cur: dict[tuple[str, int], dict] = {}
+        twice: set[tuple[str, int]] = set()
         for r in rows:
             code = _txt(r.get("reason")).upper()
             if code not in CODES:
@@ -274,7 +276,13 @@ class LeaveSync:
                 dd = int(d[8:10])
             except ValueError:
                 continue
-            cur[(str(r.get("user_id")), dd)] = r
+            k = (str(r.get("user_id")), dd)
+            if k in cur:
+                twice.add(k)                    # ซ้ำใน K36 เอง → ไม่เดาว่าแถวไหนจริง ข้ามวันนั้น
+            cur[k] = r
+        if twice:
+            self._warn_once(f"twice:{ym}:{len(twice)}",
+                            f"[LEAVE] {ym} K36 มีวันซ้ำซ้อน {len(twice)} จุด (ข้ามวันนั้น)")
 
         adds, edits, dels = [], [], []
         seen_uid: set[str] = set()
@@ -287,6 +295,8 @@ class LeaveSync:
                 continue                        # ไม่เจอชื่อใน K36 → ข้ามทั้งคน
             seen_uid.add(uid)
             for d in range(1, last + 1):
+                if (uid, d) in twice:
+                    continue
                 want = days.get(d, "")
                 have = cur.get((uid, d))
                 if want and not have:
