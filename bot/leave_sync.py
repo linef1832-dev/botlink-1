@@ -50,6 +50,8 @@ _NAME_HDR = ("ชื่อ", "姓名")
 _DEPT_HDR = ("แผนก", "部门")
 _ROLE_HDR = ("ตำแหน่ง", "职位")
 HDR_SCAN_ROWS = 20                    # หาหัวตารางในกี่แถวแรก
+MAX_ROWS = 800                        # อ่านไม่เกินกี่แถวต่อแท็บ (กันไฟล์บวม)
+MAX_BYTES = 25 * 1024 * 1024          # ไฟล์ใหญ่กว่านี้ไม่แตะ
 
 
 # ---------------------------------------------------------------- ตัวช่วยเล็ก ๆ
@@ -122,9 +124,11 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
     """
     import openpyxl                            # นำเข้าตรงนี้ ให้โมดูลนี้โหลดได้แม้ยังไม่ติดตั้ง
 
-    # ไม่ใช้ read_only เพราะไฟล์ที่ Google ส่งออกมามักประกาศขอบเขตตารางไม่ตรง
-    # แล้วโหมดนั้นจะคืนแถวมาไม่ครบ · ไฟล์ขนาดนี้ (ไม่กี่ร้อยแถว) โหมดปกติเร็วพออยู่แล้ว
-    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=False, data_only=True)
+    # read_only = สตรีมทีละแถว ใช้แรมน้อย — จำเป็นเพราะ Railway แรมจำกัด
+    # โหมดเต็มไฟล์เคยทำให้โปรเซสถูกฆ่าทิ้ง (ชีตมีสี/dropdown/รูปแบบเยอะมาก)
+    # ปัญหาเดิมของ read_only คือไฟล์จาก Google ประกาศขอบเขตตารางไม่ตรง
+    # แก้ด้วย ws.reset_dimensions() ให้ไล่หาขอบเขตจากแถวจริง
+    wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
     people: dict[str, dict[int, str]] = {}
     clash: list[str] = []
     tabs: list[str] = []
@@ -132,6 +136,10 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
     why: list[str] = []                         # แท็บไหนไม่ผ่านเพราะอะไร — ใช้บอกในสถานะ
 
     for ws in wb.worksheets:
+        try:
+            ws.reset_dimensions()               # ขอบเขตที่ Google เขียนมามักผิด
+        except Exception:
+            pass
         mo = month_of_tab(ws.title)
         if mo:
             months.append(mo)
@@ -161,7 +169,9 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
             continue
         tabs.append(ws.title)
 
-        for r in ws.iter_rows(min_row=hdr_i + 2, values_only=True):
+        for ri, r in enumerate(ws.iter_rows(min_row=1, max_row=MAX_ROWS, values_only=True)):
+            if ri < hdr_i + 1:
+                continue                        # read_only อ่านย้อนไม่ได้ → ไล่จากต้นแล้วข้าม
             row = list(r)
             if name_col >= len(row):
                 continue
@@ -188,6 +198,10 @@ def parse_workbook(data: bytes) -> tuple[dict[str, dict[int, str]], list[str], l
                     cur[d] = code
     for nm in people:
         people[nm] = {d: c for d, c in people[nm].items() if c}
+    try:
+        wb.close()
+    except Exception:
+        pass
     if clash:
         logger.warning(f"[LEAVE] ชื่อซ้ำและข้อมูลขัดกัน {len(clash)} จุด (ข้ามวันนั้น): {clash[:8]}")
     return people, tabs, months, why
@@ -202,6 +216,8 @@ def fetch_workbook(url: str) -> bytes:
         data = r.read()
     if not data[:2] == b"PK":                   # ไม่ใช่ไฟล์ xlsx = โดนเด้งไปหน้าล็อกอิน
         raise ValueError("ดาวน์โหลดชีตไม่ได้ (ชีตอาจไม่ได้เปิดให้ 'ใครมีลิงก์ก็ดูได้')")
+    if len(data) > MAX_BYTES:
+        raise ValueError(f"ไฟล์ชีตใหญ่เกินไป ({len(data) // 1024 // 1024} MB)")
     return data
 
 
