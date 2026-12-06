@@ -16,7 +16,6 @@ import discord
 from supabase import create_client, Client as SupabaseClient
 
 from chat_count import ChatCount, spawn, delete_messages_safely, TH_TZ
-from leave_sync import LeaveSync
 import nick as nickname
 
 # เวลาใน log เป็นเวลาไทย (เดิมเป็นเวลา server = UTC) และพิมพ์ออก stdout
@@ -2508,9 +2507,6 @@ async def main():
             loop.add_signal_handler(_sig, lambda n=_sig.name: asyncio.ensure_future(graceful_shutdown(n)))
     except Exception as e:
         logger.warning(f"[STATUS] ตั้ง signal handler ไม่ได้: {e}")
-    if supabase is not None:
-        # ซิงก์ตารางวันหยุดจาก Google Sheet → K36 (เงียบ ๆ ทุก 5 นาที)
-        tasks.append(asyncio.create_task(LeaveSync(supabase, sb).run()))
     if discord_token and chat_count is not None:
         tasks.append(asyncio.create_task(chat_count.run()))
     else:
