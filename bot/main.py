@@ -312,9 +312,9 @@ def group_activity_limit(chat_id, activity: str) -> int | None:
 # ── 📺 เตือนคนไม่แชร์จอ ── พนักงานที่มีหน้างานวันนี้ อยู่ห้องทำงาน (ไม่ได้พัก) แต่ไม่ได้ "ถ่ายทอดสด"
 # ปิดได้ด้วย env STREAM_ALERT=0
 STREAM_ALERT_ENABLED = os.environ.get("STREAM_ALERT", "1").strip() != "0"
-STREAM_GRACE_SEC = 0              # ไม่แชร์จอกี่วินาทีถึงเตือน (0 = เจอปุ๊บเตือนเลย ในรอบตรวจถัดไป ≤5 วิ)
+STREAM_GRACE_SEC = 0              # ไม่แชร์จอกี่วินาทีถึงเตือน (0 = เจอปุ๊บเตือนเลย ในรอบตรวจถัดไป ≤10 วิ)
 STREAM_REPEAT_MIN = 5             # ยังไม่แชร์ → เตือนซ้ำทุกกี่นาที (ไม่จำกัดครั้ง จนกว่าจะแชร์)
-STREAM_CHECK_EVERY = 5            # เช็คทุกกี่วินาที (ดูสถานะห้องเสียงในหน่วยความจำ ไม่ได้ถาม Discord/ฐานข้อมูล ไม่หนัก)
+STREAM_CHECK_EVERY = 10           # เช็คทุกกี่วินาที (ดูสถานะห้องเสียงในหน่วยความจำ ไม่ได้ถาม Discord/ฐานข้อมูล ไม่หนัก)
 # คนที่ไม่ต้องเตือน — ติ๊กในเว็บ K36 หน้า Discord → "เตือนแชร์จอ" (settings key stream_alert_exempt = [username,...])
 STREAM_EXEMPT_KEY = "stream_alert_exempt"
 STREAM_EXEMPT: set[str] = set()   # username ตัวพิมพ์เล็ก
@@ -1068,7 +1068,7 @@ class ActivityBot(discord.Client):
             NICK_SYNC_NOW.clear()
 
     async def _stream_loop(self):
-        """📺 ทุก 5 วิ: ใครมีหน้างาน อยู่ห้องทำงาน แต่ไม่แชร์จอเกิน 1 นาที → แท็กเตือนในห้องนั้น"""
+        """📺 ทุก 10 วิ: ใครมีหน้างาน อยู่ห้องทำงาน แต่ไม่แชร์จอเกิน 1 นาที → แท็กเตือนในห้องนั้น"""
         await asyncio.sleep(45)                         # รอโหลดหน้าที่ + รายชื่อคนที่พักอยู่ก่อน
         while True:
             try:
