@@ -312,7 +312,7 @@ def group_activity_limit(chat_id, activity: str) -> int | None:
 # ── 📺 เตือนคนไม่แชร์จอ ── พนักงานที่มีหน้างานวันนี้ อยู่ห้องทำงาน (ไม่ได้พัก) แต่ไม่ได้ "ถ่ายทอดสด"
 # ปิดได้ด้วย env STREAM_ALERT=0
 STREAM_ALERT_ENABLED = os.environ.get("STREAM_ALERT", "1").strip() != "0"
-STREAM_GRACE_SEC = 60             # ไม่แชร์จอติดต่อกันกี่วินาทีถึงเตือน (กันกดหยุดแป๊บเดียว/เพิ่งเข้าห้อง)
+STREAM_GRACE_SEC = 0              # ไม่แชร์จอกี่วินาทีถึงเตือน (0 = เจอปุ๊บเตือนเลย ในรอบตรวจถัดไป ≤15 วิ)
 STREAM_REPEAT_MIN = 5             # ยังไม่แชร์ → เตือนซ้ำทุกกี่นาที (ไม่จำกัดครั้ง จนกว่าจะแชร์)
 STREAM_CHECK_EVERY = 15           # เช็คทุกกี่วินาที (ดูสถานะห้องเสียงในหน่วยความจำ ไม่หนัก)
 # คนที่ไม่ต้องเตือน — ติ๊กในเว็บ K36 หน้า Discord → "เตือนแชร์จอ" (settings key stream_alert_exempt = [username,...])
@@ -1112,15 +1112,16 @@ class ActivityBot(discord.Client):
 
     async def send_stream_alert(self, member, ch, mins: int, nth: int) -> None:
         name = NAME_BY_DISCORD.get(str(member.id), member.display_name)
+        since = f"ไม่ได้แชร์มา {mins} นาที · " if mins >= 1 else ""
         text = (f"📺 {member.mention} **{name}** ยังไม่ได้แชร์จอ\n"
-                f"> ไม่ได้แชร์มา {max(1, mins)} นาที · เตือนครั้งที่ {nth}")
+                f"> {since}เตือนครั้งที่ {nth}")
         try:
             msg = await ch.send(text, allowed_mentions=discord.AllowedMentions(
                 users=[member], roles=False, everyone=False))
             self._sweep_channels[ch.id] = time_module.time()
             if BREAK_MSG_DELETE_AFTER >= 0:
                 await msg.delete(delay=BREAK_MSG_DELETE_AFTER)       # ค้างให้เห็นภาพรวม แล้วลบหลัง 2 ชม.
-            logger.info(f"[STREAM] {name} ไม่ได้แชร์จอ ({max(1, mins)} นาที) ครั้งที่ {nth} → #{ch.name}")
+            logger.info(f"[STREAM] {name} ไม่ได้แชร์จอ ({mins} นาที) ครั้งที่ {nth} → #{ch.name}")
         except Exception as e:
             logger.warning(f"[STREAM] เตือน {name} ไม่สำเร็จ: {e}")
 
