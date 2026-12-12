@@ -309,6 +309,17 @@ def group_activity_limit(chat_id, activity: str) -> int | None:
     return (a["limit"] or None) if a else None
 
 
+# ── 📺 เตือนคนไม่แชร์จอ ── พนักงานที่มีหน้างานวันนี้ อยู่ห้องทำงาน (ไม่ได้พัก) แต่ไม่ได้ "ถ่ายทอดสด"
+# ปิดได้ด้วย env STREAM_ALERT=0
+STREAM_ALERT_ENABLED = os.environ.get("STREAM_ALERT", "1").strip() != "0"
+STREAM_GRACE_SEC = 60             # ไม่แชร์จอติดต่อกันกี่วินาทีถึงเตือน (กันกดหยุดแป๊บเดียว/เพิ่งเข้าห้อง)
+STREAM_REPEAT_MIN = 5             # ยังไม่แชร์ → เตือนซ้ำทุกกี่นาที (ไม่จำกัดครั้ง จนกว่าจะแชร์)
+STREAM_CHECK_EVERY = 15           # เช็คทุกกี่วินาที (ดูสถานะห้องเสียงในหน่วยความจำ ไม่หนัก)
+# คนที่ไม่ต้องเตือน — ติ๊กในเว็บ K36 หน้า Discord → "เตือนแชร์จอ" (settings key stream_alert_exempt = [username,...])
+STREAM_EXEMPT_KEY = "stream_alert_exempt"
+STREAM_EXEMPT: set[str] = set()   # username ตัวพิมพ์เล็ก
+
+
 def info_limit(info: dict) -> int | None:
     """เวลาจำกัด (นาที) ของการพักครั้งนี้ ตามที่ตั้งไว้ในหน้าเว็บ K36"""
     return group_activity_limit(info.get("chat_id", ""), info.get("activity", ""))
@@ -475,7 +486,7 @@ TODAY_WEB: dict[str, list[str]] = {}
 
 async def load_today_webs() -> None:
     """อ่านสีเว็บ + ตารางหน้าที่ของวันนี้จาก K36 แล้วคำนวณว่าใครทำเว็บไหน"""
-    global WEB_EMOJI, TODAY_WEB
+    global WEB_EMOJI, TODAY_WEB, STREAM_EXEMPT
     if not supabase or not EMPLOYEES:
         return
     if REGISTRY_DIRTY:
@@ -489,13 +500,21 @@ async def load_today_webs() -> None:
     except Exception as e:
         logger.warning(f"[WEB_NICK] โหลดสีเว็บไม่ได้ ใช้ค่าเดิม: {e}")
     now = get_thai_time()
-    keys = sorted({k for emp in EMPLOYEES.values() for k in nickname.roster_keys(emp, now)})
+    keys = sorted({k for emp in EMPLOYEES.values() for k in nickname.roster_keys(emp, now)} | {STREAM_EXEMPT_KEY})
     try:
         res = await sb(lambda: supabase.from_("settings").select("key, value").in_("key", keys).execute())
     except Exception as e:
         logger.warning(f"[WEB_NICK] โหลดตารางหน้าที่ไม่ได้: {e}")
         return
     rows = {r["key"]: r.get("value") for r in (res.data or [])}
+    try:
+        lst = json.loads(rows.pop(STREAM_EXEMPT_KEY, None) or "[]")
+        exempt = {str(x).strip().lower() for x in lst} if isinstance(lst, list) else set()
+    except (TypeError, ValueError):
+        exempt = STREAM_EXEMPT
+    if exempt != STREAM_EXEMPT:
+        logger.info(f"[STREAM] ไม่ต้องเตือนแชร์จอ {len(exempt)} คน: {', '.join(sorted(exempt)) or '-'}")
+        STREAM_EXEMPT = exempt
     sources: dict[str, str] = {}
     new = nickname.resolve_today_webs(EMPLOYEES, rows, now, sources)
     # log เฉพาะคนที่เว็บเปลี่ยน (บอกด้วยว่าเอามาจากตารางไหน — ไว้ตรวจเวลาสีไม่ตรง)
@@ -790,6 +809,7 @@ _BREAK_MSG_RE = re.compile(
 
 
 _OVERDUE_RE = re.compile(r"[⏰⏳] <@!?\d+> \*\*(.+?)\*\* .* (?:เกินเวลาแล้ว|ใกล้ครบเวลา)")
+_STREAM_RE = re.compile(r"📺 <@!?\d+> \*\*(.+?)\*\* ยังไม่ได้แชร์จอ")
 _LATE_RE = re.compile(r"⏰ <@!?\d+> \*\*(.+?)\*\* .* กลับช้าไป \d+ นาที")
 
 
@@ -839,6 +859,8 @@ class ActivityBot(discord.Client):
         self._return_channel: dict[int, int] = {}
         # member_id → ห้องทำงานล่าสุดที่อยู่ (ไม่นับห้องกินข้าว) — ไม่ถูกล้างรายชั่วโมง
         self._last_work_channel: dict[int, int] = {}
+        # ── เตือนไม่แชร์จอ ── member_id → {"since", "last", "count"}
+        self._no_stream: dict[int, dict] = {}
         # ── แจ้งเตือนพักเกินเวลา ── member_id → ข้อความแจ้งเตือนที่ส่งไป (ลบทิ้งตอนกดกลับ)
         # member_id → ข้อความเตือนทั้งหมดของการพักครั้งนี้ (ค้างไว้ให้เห็นภาพรวม แล้วลบพร้อมชุดไป-กลับหลัง 2 ชม.)
         self._overdue_msgs: dict[int, list] = {}
@@ -889,6 +911,9 @@ class ActivityBot(discord.Client):
             logger.info(f"Snapshot: found {count} member(s) already in voice channels")
         self._ready_event.set()          # ⚠️ ต้องถึงบรรทัดนี้เสมอ — งาน Telegram/นับแชท รอสัญญาณนี้อยู่
         await self._sync_commands()
+        if STREAM_ALERT_ENABLED and not getattr(self, "_stream_started", False):
+            self._stream_started = True
+            spawn(self._stream_loop())
         if OVERDUE_ALERT_ENABLED and not getattr(self, "_overdue_started", False):
             self._overdue_started = True
             spawn(self._overdue_loop())
@@ -1042,6 +1067,63 @@ class ActivityBot(discord.Client):
                 pass
             NICK_SYNC_NOW.clear()
 
+    async def _stream_loop(self):
+        """📺 ทุก 15 วิ: ใครมีหน้างาน อยู่ห้องทำงาน แต่ไม่แชร์จอเกิน 1 นาที → แท็กเตือนในห้องนั้น"""
+        await asyncio.sleep(45)                         # รอโหลดหน้าที่ + รายชื่อคนที่พักอยู่ก่อน
+        while True:
+            try:
+                await self.stream_tick(time_module.time())
+            except Exception as e:
+                logger.warning(f"[STREAM] error: {e}")
+            await asyncio.sleep(STREAM_CHECK_EVERY)
+
+    def must_stream(self, member) -> bool:
+        """ต้องแชร์จอไหม: พนักงานที่มีหน้างาน (มีสีเว็บ) + อยู่ห้องทำงาน + ไม่ได้พัก"""
+        did = str(member.id)
+        if member.bot or not TODAY_WEB.get(did):
+            return False                                # ไม่มีหน้างาน / ผู้สอน / ยังไม่ออกหน้าที่
+        if (NAME_BY_DISCORD.get(did) or "").lower() in STREAM_EXEMPT:
+            return False                                # ติ๊ก "ไม่ต้องเตือน" ไว้ในเว็บ K36
+        ch = member.voice.channel if member.voice else None
+        if ch is None or is_destination(ch.id):
+            return False                                # ไม่อยู่ห้องเสียง / อยู่ห้องกินข้าว
+        if any(i.get("discord_id") == did for i in OUT_INFO.values()):
+            return False                                # กำลังพัก
+        return True
+
+    async def stream_tick(self, now: float) -> None:
+        seen: set[int] = set()
+        for g in self.guilds:
+            for ch in g.voice_channels:
+                for m in ch.members:
+                    if not self.must_stream(m) or m.voice.self_stream:
+                        continue                        # ไม่ต้องแชร์ / แชร์อยู่แล้ว
+                    seen.add(m.id)
+                    st = self._no_stream.setdefault(m.id, {"since": now, "last": None, "count": 0})
+                    if now - st["since"] < STREAM_GRACE_SEC:
+                        continue
+                    if st["last"] is not None and now - st["last"] < STREAM_REPEAT_MIN * 60:
+                        continue
+                    st["last"], st["count"] = now, st["count"] + 1
+                    await self.send_stream_alert(m, ch, int((now - st["since"]) // 60), st["count"])
+        for mid in list(self._no_stream):               # แชร์แล้ว / ออกจากห้อง / ไปพัก → เริ่มนับใหม่
+            if mid not in seen:
+                self._no_stream.pop(mid, None)
+
+    async def send_stream_alert(self, member, ch, mins: int, nth: int) -> None:
+        name = NAME_BY_DISCORD.get(str(member.id), member.display_name)
+        text = (f"📺 {member.mention} **{name}** ยังไม่ได้แชร์จอ\n"
+                f"> ไม่ได้แชร์มา {max(1, mins)} นาที · เตือนครั้งที่ {nth}")
+        try:
+            msg = await ch.send(text, allowed_mentions=discord.AllowedMentions(
+                users=[member], roles=False, everyone=False))
+            self._sweep_channels[ch.id] = time_module.time()
+            if BREAK_MSG_DELETE_AFTER >= 0:
+                await msg.delete(delay=BREAK_MSG_DELETE_AFTER)       # ค้างให้เห็นภาพรวม แล้วลบหลัง 2 ชม.
+            logger.info(f"[STREAM] {name} ไม่ได้แชร์จอ ({max(1, mins)} นาที) ครั้งที่ {nth} → #{ch.name}")
+        except Exception as e:
+            logger.warning(f"[STREAM] เตือน {name} ไม่สำเร็จ: {e}")
+
     async def _overdue_loop(self):
         """⏰ ทุก 30 วิ: ใครพักเกินเวลาที่กำหนด แต่ยังไม่กดกลับ → แจ้งเตือนในห้อง
         เตือนซ้ำทุก 5 นาทีไปเรื่อยๆ จนกว่าจะกดกลับ (ข้อความเตือนค้างไว้ให้เห็นทุกอัน แล้วลบพร้อมชุดไป-กลับหลัง 2 ชม.)"""
@@ -1185,7 +1267,7 @@ class ActivityBot(discord.Client):
                 try:
                     async for m in ch.history(limit=self.SWEEP_HISTORY):
                         mine = bool(me_id) and m.author.id == me_id
-                        if mine and _LATE_RE.match(m.content or ""):
+                        if mine and (_LATE_RE.match(m.content or "") or _STREAM_RE.match(m.content or "")):
                             if (now - m.created_at).total_seconds() >= min_age:
                                 try:
                                     await m.delete()                # แจ้ง "กลับช้า" ลบตามเวลาเดียวกับชุดไป-กลับ
@@ -1900,7 +1982,7 @@ async def watch_realtime_forever() -> None:
             def on_settings_change(*args, **_kw):
                 global REGISTRY_DIRTY
                 key = _rt_key(args)
-                if key.startswith("duty_roster_"):
+                if key.startswith("duty_roster_") or key == STREAM_EXEMPT_KEY:
                     loop.call_soon_threadsafe(NICK_SYNC_NOW.set)
                 elif key in nickname.REGISTRY_KEYS or key.startswith(("open_time_", "close_time_")):
                     logger.info(f"[REGISTRY] Realtime: {key} เปลี่ยน → โหลดทะเบียนใหม่")
