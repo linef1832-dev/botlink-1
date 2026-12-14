@@ -314,6 +314,9 @@ def group_activity_limit(chat_id, activity: str) -> int | None:
 STREAM_ALERT_ENABLED = os.environ.get("STREAM_ALERT", "1").strip() != "0"
 STREAM_GRACE_SEC = 0              # ไม่แชร์จอกี่วินาทีถึงเตือน (0 = เจอปุ๊บเตือนเลย ในรอบตรวจถัดไป ≤10 วิ)
 STREAM_REPEAT_MIN = 5             # ยังไม่แชร์ → เตือนซ้ำทุกกี่นาที (ไม่จำกัดครั้ง จนกว่าจะแชร์)
+# เพิ่งกดกลับที่นั่ง / เพิ่งเข้าห้องทำงาน → ให้เวลาเปิดแชร์จอก่อนกี่วินาที (กันแท็กคนที่เพิ่งกลับมานั่ง)
+STREAM_AFTER_RETURN_SEC = 60
+RETURNED_AT: dict[str, float] = {}  # discord_id → เวลาที่กดกลับที่นั่งล่าสุด
 STREAM_CHECK_EVERY = 10           # เช็คทุกกี่วินาที (ดูสถานะห้องเสียงในหน่วยความจำ ไม่ได้ถาม Discord/ฐานข้อมูล ไม่หนัก)
 # คนที่ไม่ต้องเตือน — ติ๊กในเว็บ K36 หน้า Discord → "เตือนแชร์จอ" (settings key stream_alert_exempt = [username,...])
 STREAM_EXEMPT_KEY = "stream_alert_exempt"
@@ -1098,6 +1101,10 @@ class ActivityBot(discord.Client):
                 for m in ch.members:
                     if not self.must_stream(m) or m.voice.self_stream:
                         continue                        # ไม่ต้องแชร์ / แชร์อยู่แล้ว
+                    # เพิ่งกลับจากพัก / เพิ่งเข้าห้องนี้ → รอให้เปิดแชร์จอก่อน ยังไม่นับ
+                    joined = (self._voice_join_time.get(m.id) or (None, 0))[1]
+                    if now - max(RETURNED_AT.get(str(m.id), 0), joined) < STREAM_AFTER_RETURN_SEC:
+                        continue
                     seen.add(m.id)
                     st = self._no_stream.setdefault(m.id, {"since": now, "last": None, "count": 0})
                     if now - st["since"] < STREAM_GRACE_SEC:
@@ -2427,6 +2434,7 @@ async def _handle_activity(emp: dict, parsed: dict) -> None:
     # Track activity state
     break_info = None
     if parsed["is_return"]:
+        RETURNED_AT[str(emp["discord_id"])] = time_module.time()   # ให้เวลาเปิดแชร์จอหลังกลับ
         _currently_out.pop(tid, None)
         break_info = OUT_INFO.pop(tid, None)
         # ปิด break session ใน Supabase ด้วยเวลาจาก Telegram
@@ -2497,6 +2505,7 @@ async def _handle_failed_return(tid: str, emp: dict, group_name: str) -> None:
     await discord_bot.wait_until_ready_event()
     if tid in _currently_out or await discord_bot.is_in_destination(emp["discord_id"]):
         _currently_out.pop(tid, None)
+        RETURNED_AT[str(emp["discord_id"])] = time_module.time()
         info = OUT_INFO.pop(tid, None)
         await discord_bot.send_notification(emp["discord_id"], emp["name"], "กลับที่นั่ง", True, group_name,
                                             None, info)
