@@ -473,6 +473,94 @@ async def scenario():
     check("is_group covers dest", ar.is_group("8880000002"), True)
 
 
+
+class HistTG(TG):
+    """Telegram จำลองที่มีประวัติข้อความ (ใหม่ → เก่า) ต่อกลุ่ม"""
+    def __init__(self):
+        self.hist, self.reads, self.fail = {}, [], set()
+
+    async def iter_messages(self, ent, limit=None):
+        self.reads.append(ent)
+        if ent in self.fail:
+            raise RuntimeError("CHANNEL_PRIVATE")
+        for m in sorted(self.hist.get(ent, []), key=lambda m: m.date, reverse=True)[:limit]:
+            yield m
+
+    async def get_messages(self, ent, ids=None):
+        have = {m.id: m for m in self.hist.get(ent, [])}
+        return [have.get(i) for i in ids]
+
+
+async def scenario_catchup():
+    # วันทำงานเริ่ม 08:00 · ก่อน 08:00 = วันทำงานของเมื่อวาน
+    check("day_start after 8", A.day_start(datetime(2026, 12, 18, 19, 36, tzinfo=TH)), datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc))
+    check("day_start before 8", A.day_start(datetime(2026, 12, 19, 7, 59, tzinfo=TH)), datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc))
+    check("day_start exactly 8", A.day_start(datetime(2026, 12, 19, 8, 0, tzinfo=TH)), datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc))
+
+    db = DB()
+    tg = HistTG()
+    ar = make(db, [Member("1", ROOM1)])
+    ar.get_tg_client = lambda: tg
+    ar.groups = {"1234567890": {"web": "Jun88", "name": "Jun88-88OK", "raw": "-1001234567890"}}
+    ar.dests = {}
+    now = datetime.now(timezone.utc)
+    start = A.day_start(datetime.now(TH))
+    S, D, NEW = -1001234567890, -1008880000001, -1002220000000
+    tg.hist[S] = [Msg(1, "BD10000000000001", date=start - timedelta(minutes=5)),      # ก่อน 08:00 → ไม่เก็บ
+                  Msg(2, "BD10000000000002", date=start + timedelta(minutes=1)),
+                  Msg(3, "BD10000000000003", photo=True, date=now - timedelta(minutes=1))]
+    refs = lambda: {r["ref"]: r for r in db.tables.get("adjust_refs", [])}
+    await ar.backfill()
+    check("startup: since 08:00 only", sorted(refs()), ["BD10000000000002", "BD10000000000003"])
+    reads = len(tg.reads)
+    await ar.backfill()
+    check("nothing new → no re-read", len(tg.reads), reads)
+
+    # เพิ่มกลุ่มปลายทางทีหลัง → ย้อนเก็บเฉพาะกลุ่มนั้น · Forward ที่ทำไปแล้วตั้งแต่ 08:00 → ดำเนินการแล้ว
+    tg.hist[D] = [Msg(9, "fwd BD10000000000002", date=start + timedelta(hours=1), sender="FWD"),
+                  Msg(8, "fwd BD10000000000001", date=start - timedelta(hours=1))]
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "d1", "raw": str(D)}}
+    await ar.backfill()
+    check("new dest: only that group read", tg.reads[reads:], [D])
+    check("new dest: forwarded today → done", (refs()["BD10000000000002"]["status"], refs()["BD10000000000002"]["done_by"]), ("done", "FWD"))
+    check("new dest: other stays pending", refs()["BD10000000000003"]["status"], "pending")
+    check("dest msg before 08:00 not recorded", any(d["ref"] == "BD10000000000001" for d in db.tables.get("adjust_dest_seen", [])), False)
+
+    # เพิ่มกลุ่มต้นทางใหม่ ที่มีเลขซึ่ง Forward ไปแล้ว → เป็นดำเนินการแล้วเลย · รูปไม่อัปโหลดซ้ำ
+    tg.hist[D].append(Msg(10, "fwd BD20000000000001", date=start + timedelta(hours=2)))
+    ar._caught.discard("8880000001")                   # (จำลองว่าเห็น Forward นี้ตอนสด)
+    await ar.backfill()
+    tg.hist[NEW] = [Msg(5, "BD20000000000001", date=start + timedelta(hours=1))]
+    ar.groups["2220000000"] = {"web": "Jun88", "name": "new", "raw": str(NEW)}
+    files = len(db.files)
+    await ar.backfill()
+    check("new source matched to earlier forward", refs()["BD20000000000001"]["status"], "done")
+    check("old source not re-read, no re-upload", (tg.reads.count(S), len(db.files)), (1, files))
+
+    # บอทไม่อยู่ในกลุ่ม → ข้าม ไม่วนลองทุก 10 วิ · กลุ่มอื่นยังทำ
+    BAD = -1003330000000
+    tg.fail.add(BAD)
+    ar.groups["3330000000"] = {"web": "Jun88", "name": "bad", "raw": str(BAD)}
+    await ar.backfill(); await ar.backfill()
+    check("failing group tried once", tg.reads.count(BAD), 1)
+
+    # ลบกลุ่มออกแล้วใส่กลับ → ย้อนเก็บใหม่
+    del ar.groups["2220000000"]
+    await ar.backfill()
+    ar.groups["2220000000"] = {"web": "Jun88", "name": "new", "raw": str(NEW)}
+    await ar.backfill()
+    check("re-added group read again", tg.reads.count(NEW), 2)
+
+    # ต่อ Telegram ใหม่ (รีสตาร์ท) → อ่านทุกกลุ่มอีกรอบ แต่ไม่มีเลขซ้ำ
+    before = dict((k, v["status"]) for k, v in refs().items())
+    tg2 = HistTG(); tg2.hist = tg.hist
+    ar.get_tg_client = lambda: tg2
+    await ar.backfill()
+    check("restart: all groups re-read", sorted(set(tg2.reads)), sorted([S, D, NEW, BAD]))
+    check("restart: no duplicates / status unchanged", dict((k, v["status"]) for k, v in refs().items()), before)
+
+
 asyncio.run(scenario())
+asyncio.run(scenario_catchup())
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
