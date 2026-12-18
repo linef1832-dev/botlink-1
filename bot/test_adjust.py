@@ -127,6 +127,9 @@ class Q:
     def update(self, patch):
         self.op, self.payload = "update", patch; return self
 
+    def delete(self):
+        self.op = "delete"; return self
+
     def upsert(self, rows, **kw):
         self.op, self.payload, self.kw = "upsert", rows, kw; return self
 
@@ -144,6 +147,11 @@ class Q:
                 rows.append({"id": self.db.seq, **base, **r})
             return Res([])
         hit = [r for r in rows if all(f(r) for f in self.f)]
+        if self.op == "delete":
+            if self.db.fail_delete:
+                raise RuntimeError("delete failed")
+            rows[:] = [r for r in rows if r not in hit]
+            return Res(hit)
         if self.op == "update":
             for r in hit:
                 if "ref" in self.payload and any(x["ref"] == self.payload["ref"] and x is not r for x in rows):
@@ -175,6 +183,7 @@ class Bucket:
 class DB:
     def __init__(self):
         self.tables, self.files, self.seq = {}, {}, 0
+        self.fail_delete = False
         self.storage = types.SimpleNamespace(from_=lambda b: Bucket(self))
 
     def from_(self, t):
@@ -492,72 +501,61 @@ class HistTG(TG):
 
 
 async def scenario_catchup():
-    # วันทำงานเริ่ม 08:00 · ก่อน 08:00 = วันทำงานของเมื่อวาน
-    check("day_start after 8", A.day_start(datetime(2026, 12, 18, 19, 36, tzinfo=TH)), datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc))
-    check("day_start before 8", A.day_start(datetime(2026, 12, 19, 7, 59, tzinfo=TH)), datetime(2026, 12, 18, 1, 0, tzinfo=timezone.utc))
-    check("day_start exactly 8", A.day_start(datetime(2026, 12, 19, 8, 0, tzinfo=TH)), datetime(2026, 12, 19, 1, 0, tzinfo=timezone.utc))
-
     db = DB()
     tg = HistTG()
     ar = make(db, [Member("1", ROOM1)])
     ar.get_tg_client = lambda: tg
     ar.groups = {"1234567890": {"web": "Jun88", "name": "Jun88-88OK", "raw": "-1001234567890"}}
-    ar.dests = {}
-    now = datetime.now(timezone.utc)
-    start = A.day_start(datetime.now(TH))
-    S, D, NEW = -1001234567890, -1008880000001, -1002220000000
-    tg.hist[S] = [Msg(1, "BD10000000000001", date=start - timedelta(minutes=5)),      # ก่อน 08:00 → ไม่เก็บ
-                  Msg(2, "BD10000000000002", date=start + timedelta(minutes=1)),
-                  Msg(3, "BD10000000000003", photo=True, date=now - timedelta(minutes=1))]
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "d1", "raw": "-1008880000001"}}
+    events = []
+    ar.status_event = lambda m: events.append(m)
+    S, D = -1001234567890, -1008880000001
+    since = datetime.now(TH).replace(hour=8, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    t = lambda h: since + timedelta(hours=h)
+    tg.hist[S] = [Msg(1, "BD10000000000001", date=t(-0.1)),                 # ก่อน 08:00 → ไม่เก็บ
+                  Msg(2, "BD10000000000002", date=t(1)),
+                  Msg(3, "BD10000000000003", photo=True, date=t(2))]
+    tg.hist[D] = [Msg(9, "fwd BD10000000000002", date=t(3), sender="FWD"), Msg(8, "fwd BD10000000000001", date=t(-1))]
     refs = lambda: {r["ref"]: r for r in db.tables.get("adjust_refs", [])}
-    await ar.backfill()
-    check("startup: since 08:00 only", sorted(refs()), ["BD10000000000002", "BD10000000000003"])
-    reads = len(tg.reads)
-    await ar.backfill()
-    check("nothing new → no re-read", len(tg.reads), reads)
+    settings = db.tables.setdefault("settings", [])
 
-    # เพิ่มกลุ่มปลายทางทีหลัง → ย้อนเก็บเฉพาะกลุ่มนั้น · Forward ที่ทำไปแล้วตั้งแต่ 08:00 → ดำเนินการแล้ว
-    tg.hist[D] = [Msg(9, "fwd BD10000000000002", date=start + timedelta(hours=1), sender="FWD"),
-                  Msg(8, "fwd BD10000000000001", date=start - timedelta(hours=1))]
-    ar.dests = {"8880000001": {"web": "Jun88", "name": "d1", "raw": str(D)}}
-    await ar.backfill()
-    check("new dest: only that group read", tg.reads[reads:], [D])
-    check("new dest: forwarded today → done", (refs()["BD10000000000002"]["status"], refs()["BD10000000000002"]["done_by"]), ("done", "FWD"))
-    check("new dest: other stays pending", refs()["BD10000000000003"]["status"], "pending")
-    check("dest msg before 08:00 not recorded", any(d["ref"] == "BD10000000000001" for d in db.tables.get("adjust_dest_seen", [])), False)
+    await ar.check_catchup_request()
+    check("no request → nothing read", tg.reads, [])
 
-    # เพิ่มกลุ่มต้นทางใหม่ ที่มีเลขซึ่ง Forward ไปแล้ว → เป็นดำเนินการแล้วเลย · รูปไม่อัปโหลดซ้ำ
-    tg.hist[D].append(Msg(10, "fwd BD20000000000001", date=start + timedelta(hours=2)))
-    ar._caught.discard("8880000001")                   # (จำลองว่าเห็น Forward นี้ตอนสด)
-    await ar.backfill()
-    tg.hist[NEW] = [Msg(5, "BD20000000000001", date=start + timedelta(hours=1))]
-    ar.groups["2220000000"] = {"web": "Jun88", "name": "new", "raw": str(NEW)}
+    settings.append({"key": A.CATCHUP_KEY, "value": since.isoformat()})
+    await ar.check_catchup_request(); await ar._catchup_task
+    check("request removed (one time)", any(r["key"] == A.CATCHUP_KEY for r in settings), False)
+    check("since 08:00 only", sorted(refs()), ["BD10000000000002", "BD10000000000003"])
+    check("forwarded → done", (refs()["BD10000000000002"]["status"], refs()["BD10000000000003"]["status"]), ("done", "pending"))
+    check("status event", events[-1], f"💰 ย้อนเก็บเลขปรับยอดตั้งแต่ {since.strftime('%d/%m %H:%M')} เสร็จ — อ่าน 3 ข้อความ · เลขใหม่ 2 · ดำเนินการแล้ว 1")
+    n = len(tg.reads)
+    await ar.check_catchup_request()
+    check("no repeat after done", len(tg.reads), n)
+
+    # สั่งซ้ำ → ไม่มีเลขซ้ำ / รูปไม่อัปโหลดซ้ำ
     files = len(db.files)
-    await ar.backfill()
-    check("new source matched to earlier forward", refs()["BD20000000000001"]["status"], "done")
-    check("old source not re-read, no re-upload", (tg.reads.count(S), len(db.files)), (1, files))
+    settings.append({"key": A.CATCHUP_KEY, "value": since.isoformat()})
+    await ar.check_catchup_request(); await ar._catchup_task
+    check("rerun: no duplicates, no re-upload", (len(db.tables["adjust_refs"]), len(db.files)), (2, files))
 
-    # บอทไม่อยู่ในกลุ่ม → ข้าม ไม่วนลองทุก 10 วิ · กลุ่มอื่นยังทำ
-    BAD = -1003330000000
-    tg.fail.add(BAD)
-    ar.groups["3330000000"] = {"web": "Jun88", "name": "bad", "raw": str(BAD)}
-    await ar.backfill(); await ar.backfill()
-    check("failing group tried once", tg.reads.count(BAD), 1)
+    # เวลาไม่มีโซน = เวลาไทย · เวลาผิด → ลบคำสั่งทิ้ง ไม่ทำ
+    settings.append({"key": A.CATCHUP_KEY, "value": "ไม่ใช่เวลา"})
+    n = len(tg.reads)
+    await ar.check_catchup_request()
+    check("bad time: removed, not run", (any(r["key"] == A.CATCHUP_KEY for r in settings), len(tg.reads)), (False, n))
+    # ลบคำสั่งไม่ได้ → ไม่ทำ (กันวนทำซ้ำทุก 30 วิ)
+    db.fail_delete = True
+    settings.append({"key": A.CATCHUP_KEY, "value": since.isoformat()})
+    await ar.check_catchup_request()
+    check("cannot delete → not run", len(tg.reads), n)
+    db.fail_delete = False
+    settings[:] = [r for r in settings if r["key"] != A.CATCHUP_KEY]
 
-    # ลบกลุ่มออกแล้วใส่กลับ → ย้อนเก็บใหม่
-    del ar.groups["2220000000"]
-    await ar.backfill()
-    ar.groups["2220000000"] = {"web": "Jun88", "name": "new", "raw": str(NEW)}
-    await ar.backfill()
-    check("re-added group read again", tg.reads.count(NEW), 2)
-
-    # ต่อ Telegram ใหม่ (รีสตาร์ท) → อ่านทุกกลุ่มอีกรอบ แต่ไม่มีเลขซ้ำ
-    before = dict((k, v["status"]) for k, v in refs().items())
-    tg2 = HistTG(); tg2.hist = tg.hist
-    ar.get_tg_client = lambda: tg2
-    await ar.backfill()
-    check("restart: all groups re-read", sorted(set(tg2.reads)), sorted([S, D, NEW, BAD]))
-    check("restart: no duplicates / status unchanged", dict((k, v["status"]) for k, v in refs().items()), before)
+    # กลุ่มที่บอทไม่ได้อยู่ → ข้าม กลุ่มอื่นยังทำ + บอกในสถานะ
+    tg.fail.add(S)
+    settings.append({"key": A.CATCHUP_KEY, "value": since.replace(tzinfo=None).isoformat()})
+    await ar.check_catchup_request(); await ar._catchup_task
+    check("failing group reported, others still read", ("อ่านไม่ได้: Jun88-88OK" in events[-1], tg.reads[-1]), (True, D))
 
 
 asyncio.run(scenario())

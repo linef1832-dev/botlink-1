@@ -34,6 +34,10 @@ REFS_TABLE = "adjust_refs"
 DEST_TABLE = "adjust_dest_seen"
 GROUPS_TABLE = "adjust_groups"
 PREFIX_KEY = "adjust_prefixes"
+# สั่งย้อนเก็บครั้งเดียว: ใส่ settings.adjust_catchup_from = เวลา ISO (เช่น 2026-12-18T08:00:00+07:00)
+# → บอทลบคำสั่งทิ้งก่อน แล้วย้อนเก็บทุกกลุ่มตั้งแต่เวลานั้น 1 รอบ (ปกติบอทไม่ย้อนเกิน 3 ชม.)
+CATCHUP_KEY = "adjust_catchup_from"
+CATCHUP_MAX_MSGS = 5000           # กันอ่านย้อนเยอะเกินในกลุ่มที่แชทเยอะมาก
 BUCKET = "adjust-images"
 DEFAULT_PREFIXES = ["BD", "MKD"]
 
@@ -44,20 +48,10 @@ WAIT_RETRY = 60                   # วินาที — ยังไม่ม
 REMIND_BEFORE_MIN = 10            # เตือนก่อนเลิกกะกี่นาที
 IMAGE_KEEP_DAYS = 7
 CLEAN_EVERY = 3600                # วินาที
-DAY_START_HOUR = 8                # วันทำงานเริ่ม 08:00 — กลุ่มใหม่ / เปิดบอทใหม่ → ย้อนเก็บเลขตั้งแต่ 08:00 ของวันทำงานนี้
-CATCHUP_MAX_MSGS = 5000           # กันอ่านย้อนเยอะเกินในกลุ่มที่แชทเยอะมาก
+BACKFILL_HOURS = 3                # เปิดบอทใหม่ → ไล่เก็บข้อความย้อนหลังกี่ชั่วโมง
 RECHECK_HOURS = 24                # เปิดบอทใหม่ → ตรวจว่าข้อความที่เก็บไว้ถูกแก้/ลบระหว่างบอทปิดไหม
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 TH_TZ = timezone(timedelta(hours=7))
-
-
-def day_start(now_th: datetime) -> datetime:
-    """08:00 ของวันทำงานนี้ (ก่อน 08:00 = ยังเป็นวันทำงานของเมื่อวาน · กะดึก) — คืนเป็น UTC"""
-    now_th = now_th.astimezone(TH_TZ)
-    start = now_th.replace(hour=DAY_START_HOUR, minute=0, second=0, microsecond=0)
-    if now_th < start:
-        start -= timedelta(days=1)
-    return start.astimezone(timezone.utc)
 
 ACTIVE_STATUSES = ("assign", "waiting")
 
@@ -217,7 +211,6 @@ class AdjustRefs:
         self._msg_locks: dict[tuple[str, int], asyncio.Lock] = {}
         self._backfilled_for = None
         self._catchup_task = None
-        self._caught: set[str] = set()       # กลุ่มที่ย้อนเก็บเลขของวันนี้แล้ว (ต่อการเชื่อม Telegram 1 ครั้ง)
 
     # ---------------- ตัวช่วย ----------------
     async def _db(self, fn):
@@ -574,50 +567,26 @@ class AdjustRefs:
             return False
 
     # ---------------- เปิดบอทใหม่: เก็บตก ----------------
-    async def _safe_backfill(self) -> None:
-        try:
-            await self.backfill()
-        except Exception as e:
-            logger.error(f"[ADJUST] ย้อนเก็บเลขผิดพลาด: {e}")
-
     async def backfill(self) -> None:
-        """ย้อนเก็บเลขตั้งแต่ 08:00 ของวันทำงานนี้
-        - เปิดบอทใหม่ / ต่อ Telegram ใหม่ → ทุกกลุ่ม + ตรวจข้อความเก่าที่ถูกแก้/ลบระหว่างบอทปิด
-        - เพิ่มกลุ่มใหม่ในหน้าตั้งค่า → เฉพาะกลุ่มนั้น
-        เรียกซ้ำได้ปลอดภัย: เลขที่มีอยู่แล้วข้าม · Forward ที่นับแล้วข้าม"""
+        """ข้อความใหม่ระหว่างบอทปิด + ข้อความเก่าที่ถูกแก้/ลบระหว่างบอทปิด"""
         client = self.get_tg_client()
-        if client is None:
+        if client is None or not (self.groups or self.dests):
             return
-        first = self._backfilled_for is not client
-        if first:
-            self._backfilled_for = client
-            self._caught = set()
-        configured = {*self.groups, *self.dests}
-        self._caught &= configured                     # กลุ่มที่ถูกลบออก → ใส่กลับมาใหม่จะย้อนเก็บอีกรอบ
-        # กลุ่มต้นทางก่อน แล้วค่อยกลุ่มปลายทาง (เลขที่เพิ่งเห็นจะได้จับคู่กับที่ Forward ไปแล้วทันที)
-        todo = [(c, g) for c, g in [*self.groups.items(), *self.dests.items()] if c not in self._caught]
-        if not todo and not first:
+        if self._backfilled_for is client:
             return
-        since = day_start(datetime.now(TH_TZ))
+        self._backfilled_for = client
+        since = datetime.now(timezone.utc) - timedelta(hours=BACKFILL_HOURS)
         added = 0
-        for chat_id, g in todo:
-            self._caught.add(chat_id)                  # สำเร็จหรือไม่ก็ไม่วนซ้ำทุก 10 วิ (บอทไม่อยู่ในกลุ่ม ฯลฯ)
+        # กลุ่มต้นทางก่อน แล้วค่อยกลุ่มปลายทาง (เลขที่เพิ่งเห็นจะได้จับคู่กับที่ Forward ไปแล้วทันที)
+        for chat_id, g in [*self.groups.items(), *self.dests.items()]:
             ent = peer_id(g.get("raw"), chat_id)
-            n = seen = 0
             try:
-                async for m in client.iter_messages(ent, limit=CATCHUP_MAX_MSGS):
+                async for m in client.iter_messages(ent, limit=500):
                     if m.date and m.date < since:
                         break
-                    seen += 1
-                    n += await self.on_new_message(m, ent)
+                    added += await self.on_new_message(m, ent)
             except Exception as e:
-                logger.warning(f"[ADJUST] ย้อนเก็บกลุ่ม {g.get('name') or chat_id} ไม่ได้ (บอทอยู่ในกลุ่มไหม / Chat ID ถูกไหม): {e}")
-                continue
-            added += n
-            if not first:
-                logger.info(f"[ADJUST] กลุ่มใหม่ {g['web']} · {g.get('name') or chat_id}: ย้อนอ่านตั้งแต่ 08:00 {seen} ข้อความ · เลขใหม่ {n}")
-        if not first:
-            return
+                logger.warning(f"[ADJUST] เก็บตกกลุ่ม {g.get('name') or chat_id} ไม่ได้: {e}")
         # ข้อความเก่าที่ถูกแก้/ลบตอนบอทปิด
         edited = deleted = 0
         try:
@@ -669,6 +638,64 @@ class AdjustRefs:
             logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบย้อนหลังไม่ได้: {e}")
         if added or edited or deleted:
             logger.info(f"[ADJUST] เก็บตก: เลขใหม่ {added} · ถูกแก้ {edited} · ถูกลบ {deleted}")
+
+    # ---------------- ย้อนเก็บครั้งเดียว (สั่งผ่าน settings) ----------------
+    async def check_catchup_request(self) -> None:
+        if not self.db or not self.config_loaded or self.get_tg_client() is None:
+            return
+        if self._catchup_task is not None and not self._catchup_task.done():
+            return
+        try:
+            res = await self._db(lambda: self.db.from_("settings").select("value").eq("key", CATCHUP_KEY).execute())
+        except Exception:
+            return
+        if not res.data:
+            return
+        raw = str((res.data[0] or {}).get("value") or "").strip().strip('"')
+        try:                                           # ลบคำสั่งก่อน → ทำแค่ครั้งเดียวแน่นอน (ลบไม่ได้ = ไม่ทำ กันวนซ้ำ)
+            await self._db(lambda: self.db.from_("settings").delete().eq("key", CATCHUP_KEY).execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] ลบคำสั่งย้อนเก็บไม่ได้ → ข้าม: {e}")
+            return
+        try:
+            since = datetime.fromisoformat(raw)
+            if since.tzinfo is None:
+                since = since.replace(tzinfo=TH_TZ)
+        except ValueError:
+            logger.warning(f"[ADJUST] คำสั่งย้อนเก็บ: เวลาไม่ถูกต้อง {raw!r} → ข้าม")
+            return
+        self._catchup_task = asyncio.create_task(self.catchup(since))
+
+    async def catchup(self, since: datetime) -> int:
+        """ย้อนเก็บทุกกลุ่ม (ต้นทางก่อน แล้วปลายทาง) ตั้งแต่ since · เลขที่มีแล้วข้าม · Forward ที่นับแล้วข้าม"""
+        client = self.get_tg_client()
+        if client is None:
+            return 0
+        since = since.astimezone(timezone.utc)
+        label = since.astimezone(TH_TZ).strftime("%d/%m %H:%M")
+        logger.info(f"[ADJUST] ย้อนเก็บครั้งเดียว ตั้งแต่ {label} · ต้นทาง {len(self.groups)} · ปลายทาง {len(self.dests)}")
+        added = read = done = 0
+        bad = []
+        for chat_id, g in [*self.groups.items(), *self.dests.items()]:
+            is_dest = chat_id in self.dests
+            ent = peer_id(g.get("raw"), chat_id)
+            try:
+                async for m in client.iter_messages(ent, limit=CATCHUP_MAX_MSGS):
+                    if m.date and m.date < since:
+                        break
+                    read += 1
+                    if is_dest:
+                        done += await self.on_dest_message(m, ent)
+                    else:
+                        added += await self.on_new_message(m, ent)
+            except Exception as e:
+                bad.append(g.get("name") or chat_id)
+                logger.warning(f"[ADJUST] ย้อนเก็บกลุ่ม {g.get('name') or chat_id} ไม่ได้ (บอทอยู่ในกลุ่มไหม / Chat ID ถูกไหม): {e}")
+        msg = (f"💰 ย้อนเก็บเลขปรับยอดตั้งแต่ {label} เสร็จ — อ่าน {read} ข้อความ · เลขใหม่ {added} · ดำเนินการแล้ว {done}"
+               + (f" · อ่านไม่ได้: {', '.join(bad)}" if bad else ""))
+        logger.info(f"[ADJUST] {msg}")
+        await self._status(msg)
+        return added
 
     # ---------------- หาคนรับงาน ----------------
     def _employee_by_did(self, did: str) -> dict:
@@ -899,9 +926,9 @@ class AdjustRefs:
                 if t - last_cfg >= CONFIG_EVERY:
                     last_cfg = t
                     await self.load_config()
-                # เปิดบอทใหม่ / มีกลุ่มใหม่ → ย้อนเก็บตั้งแต่ 08:00 · ทำเบื้องหลัง ไม่ให้การส่งงานรอ (ไม่มีอะไรใหม่ = จบทันที)
-                if self.config_loaded and self.get_tg_client() is not None and (self._catchup_task is None or self._catchup_task.done()):
-                    self._catchup_task = asyncio.create_task(self._safe_backfill())
+                    await self.check_catchup_request()    # มีคำสั่งย้อนเก็บครั้งเดียวไหม
+                if self.config_loaded and self.get_tg_client() is not None and self._backfilled_for is not self.get_tg_client():
+                    await self.backfill()
                 if self.config_loaded:
                     async with self._lock:
                         await self.process_assignments()
