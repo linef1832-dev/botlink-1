@@ -127,6 +127,9 @@ class Q:
     def update(self, patch):
         self.op, self.payload = "update", patch; return self
 
+    def delete(self):
+        self.op = "delete"; return self
+
     def upsert(self, rows, **kw):
         self.op, self.payload, self.kw = "upsert", rows, kw; return self
 
@@ -144,6 +147,11 @@ class Q:
                 rows.append({"id": self.db.seq, **base, **r})
             return Res([])
         hit = [r for r in rows if all(f(r) for f in self.f)]
+        if self.op == "delete":
+            if self.db.fail_delete:
+                raise RuntimeError("delete failed")
+            rows[:] = [r for r in rows if r not in hit]
+            return Res(hit)
         if self.op == "update":
             for r in hit:
                 if "ref" in self.payload and any(x["ref"] == self.payload["ref"] and x is not r for x in rows):
@@ -175,6 +183,7 @@ class Bucket:
 class DB:
     def __init__(self):
         self.tables, self.files, self.seq = {}, {}, 0
+        self.fail_delete = False
         self.storage = types.SimpleNamespace(from_=lambda b: Bucket(self))
 
     def from_(self, t):
@@ -473,6 +482,83 @@ async def scenario():
     check("is_group covers dest", ar.is_group("8880000002"), True)
 
 
+
+class HistTG(TG):
+    """Telegram จำลองที่มีประวัติข้อความ (ใหม่ → เก่า) ต่อกลุ่ม"""
+    def __init__(self):
+        self.hist, self.reads, self.fail = {}, [], set()
+
+    async def iter_messages(self, ent, limit=None):
+        self.reads.append(ent)
+        if ent in self.fail:
+            raise RuntimeError("CHANNEL_PRIVATE")
+        for m in sorted(self.hist.get(ent, []), key=lambda m: m.date, reverse=True)[:limit]:
+            yield m
+
+    async def get_messages(self, ent, ids=None):
+        have = {m.id: m for m in self.hist.get(ent, [])}
+        return [have.get(i) for i in ids]
+
+
+async def scenario_catchup():
+    db = DB()
+    tg = HistTG()
+    ar = make(db, [Member("1", ROOM1)])
+    ar.get_tg_client = lambda: tg
+    ar.groups = {"1234567890": {"web": "Jun88", "name": "Jun88-88OK", "raw": "-1001234567890"}}
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "d1", "raw": "-1008880000001"}}
+    events = []
+    ar.status_event = lambda m: events.append(m)
+    S, D = -1001234567890, -1008880000001
+    since = datetime.now(TH).replace(hour=8, minute=0, second=0, microsecond=0) - timedelta(days=1)
+    t = lambda h: since + timedelta(hours=h)
+    tg.hist[S] = [Msg(1, "BD10000000000001", date=t(-0.1)),                 # ก่อน 08:00 → ไม่เก็บ
+                  Msg(2, "BD10000000000002", date=t(1)),
+                  Msg(3, "BD10000000000003", photo=True, date=t(2))]
+    tg.hist[D] = [Msg(9, "fwd BD10000000000002", date=t(3), sender="FWD"), Msg(8, "fwd BD10000000000001", date=t(-1))]
+    refs = lambda: {r["ref"]: r for r in db.tables.get("adjust_refs", [])}
+    settings = db.tables.setdefault("settings", [])
+
+    await ar.check_catchup_request()
+    check("no request → nothing read", tg.reads, [])
+
+    settings.append({"key": A.CATCHUP_KEY, "value": since.isoformat()})
+    await ar.check_catchup_request(); await ar._catchup_task
+    check("request removed (one time)", any(r["key"] == A.CATCHUP_KEY for r in settings), False)
+    check("since 08:00 only", sorted(refs()), ["BD10000000000002", "BD10000000000003"])
+    check("forwarded → done", (refs()["BD10000000000002"]["status"], refs()["BD10000000000003"]["status"]), ("done", "pending"))
+    check("status event", events[-1], f"💰 ย้อนเก็บเลขปรับยอดตั้งแต่ {since.strftime('%d/%m %H:%M')} เสร็จ — อ่าน 3 ข้อความ · เลขใหม่ 2 · ดำเนินการแล้ว 1")
+    n = len(tg.reads)
+    await ar.check_catchup_request()
+    check("no repeat after done", len(tg.reads), n)
+
+    # สั่งซ้ำ → ไม่มีเลขซ้ำ / รูปไม่อัปโหลดซ้ำ
+    files = len(db.files)
+    settings.append({"key": A.CATCHUP_KEY, "value": since.isoformat()})
+    await ar.check_catchup_request(); await ar._catchup_task
+    check("rerun: no duplicates, no re-upload", (len(db.tables["adjust_refs"]), len(db.files)), (2, files))
+
+    # เวลาไม่มีโซน = เวลาไทย · เวลาผิด → ลบคำสั่งทิ้ง ไม่ทำ
+    settings.append({"key": A.CATCHUP_KEY, "value": "ไม่ใช่เวลา"})
+    n = len(tg.reads)
+    await ar.check_catchup_request()
+    check("bad time: removed, not run", (any(r["key"] == A.CATCHUP_KEY for r in settings), len(tg.reads)), (False, n))
+    # ลบคำสั่งไม่ได้ → ไม่ทำ (กันวนทำซ้ำทุก 30 วิ)
+    db.fail_delete = True
+    settings.append({"key": A.CATCHUP_KEY, "value": since.isoformat()})
+    await ar.check_catchup_request()
+    check("cannot delete → not run", len(tg.reads), n)
+    db.fail_delete = False
+    settings[:] = [r for r in settings if r["key"] != A.CATCHUP_KEY]
+
+    # กลุ่มที่บอทไม่ได้อยู่ → ข้าม กลุ่มอื่นยังทำ + บอกในสถานะ
+    tg.fail.add(S)
+    settings.append({"key": A.CATCHUP_KEY, "value": since.replace(tzinfo=None).isoformat()})
+    await ar.check_catchup_request(); await ar._catchup_task
+    check("failing group reported, others still read", ("อ่านไม่ได้: Jun88-88OK" in events[-1], tg.reads[-1]), (True, D))
+
+
 asyncio.run(scenario())
+asyncio.run(scenario_catchup())
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
