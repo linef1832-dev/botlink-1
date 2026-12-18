@@ -19,8 +19,9 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import difflib
+import json
+import logging
 import re
 import time as time_module
 from collections import defaultdict
@@ -60,12 +61,18 @@ _BOT_REPLY_PREFIXES = (
     "❌ บันทึกไม่สำเร็จ", "ℹ️ รอบนี้",
 )
 
-# "ชื่อ + ตัวเลข": "MK8 15", "MK8:15", "MK8 = 15", "MK8 แชท 15", "MK8 15แชท"
-# ชื่อ = ตัวอักษรอังกฤษนำหน้า ตามด้วยอักษร/ตัวเลข (ชื่อเว็บทุกตัวขึ้นต้นด้วยตัวอักษร)
-_PAIR_RE = re.compile(
-    r"(?<![A-Za-z])([A-Za-z][A-Za-z0-9]*)"
-    r"\s*(?:[:=\-–]\s*)?(?:แชท|chat|Chat|CHAT)?\s*(?:[:=\-–]\s*)?(\d{1,5})"
-)
+# รูปแบบคำตอบ "ชื่อเว็บ + ตัวเลข": "MK8 15", "MK8:15", "MK8 = 15", "MK8 แชท 15", "MK8 15แชท", "J-88 15"
+# ชื่อเว็บไม่ได้เดาจากรูปแบบแล้ว — เอารายชื่อเว็บจริงจาก K36 (ตั้งค่าระบบ → รายการเว็บ) มาหาในข้อความตรงๆ
+# ชื่อจะเป็นแบบไหนก็ได้ (มีขีด / จุด / ขึ้นต้นด้วยตัวเลข) แต่ต้องพิมพ์ตรงทุกตัวอักษร รวมตัวพิมพ์ใหญ่/เล็ก
+_NUM_AFTER_NAME = re.compile(r"\s*(?:[:=\-–]\s*)?(?:แชท|chat|Chat|CHAT)?\s*(?:[:=\-–]\s*)?(\d{1,5})")
+# คำที่ "ติดกัน" เป็นก้อนเดียว (ใช้หาคำที่พิมพ์ชื่อเว็บผิด) — อักษรอังกฤษ/ตัวเลข/ขีด/จุด/ขีดล่าง
+_WORD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]*")
+_WORD_NUM_GLUED = re.compile(r"^(.*[A-Za-z].*?)[-–](\d{1,5})$")   # "mk8-15" = ชื่อ mk8 + 15
+
+
+def _is_name_char(c: str) -> bool:
+    """ตัวอักษรที่ถือว่าเป็นส่วนหนึ่งของชื่อเว็บ (ใช้ดูว่าชื่อที่เจอ ไม่ได้เป็นแค่ท่อนหนึ่งของคำที่ยาวกว่า)"""
+    return c.isascii() and (c.isalnum() or c in "_.")
 _IGNORE_WORDS = {"chat"}   # คำที่ไม่ใช่ชื่อเว็บ เช่น "chat 15"
 
 
@@ -132,6 +139,19 @@ async def delete_messages_safely(ch, items) -> int:
 # ----------------------------------------------------------------------
 # ฟังก์ชันล้วน (ไม่ยุ่งกับ Discord/DB) — ทดสอบแยกได้
 # ----------------------------------------------------------------------
+def team_list_names(raw) -> list[str]:
+    """รายชื่อเว็บจาก K36 → ตั้งค่าระบบ → รายการเว็บ (settings.team_list = JSON [{name, system, aliases}])
+    อ่านไม่ได้ / ว่าง → [] (ให้ผู้เรียกใช้รายชื่อสำรอง)"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else None
+        except ValueError:
+            raw = None
+    if not isinstance(raw, list):
+        return []
+    return web_name_list(raw)
+
+
 def web_name_list(webs: list) -> list[str]:
     out = []
     for w in webs or []:
@@ -146,20 +166,56 @@ def parse_reply(text: str, web_names: list[str]) -> tuple[dict[str, int], list[t
 
     คืน (found {ชื่อเว็บ: จำนวน}, invalid [(คำที่พิมพ์มา, ชื่อที่น่าจะหมายถึง หรือ None)])
     """
+    text = text or ""
     found: dict[str, int] = {}
     invalid: list[tuple[str, str | None]] = []
-    exact = set(web_names)
-    by_lower = {n.lower(): n for n in web_names}
-    for m in _PAIR_RE.finditer(text or ""):
-        token, num = m.group(1), int(m.group(2))
-        if token in exact:
-            found[token] = num
+    names = sorted({n for n in web_names if n}, key=len, reverse=True)   # ยาวก่อน: K188 ต้องถูกลองก่อน K18
+    by_lower = {n.lower(): n for n in web_names if n}
+
+    # 1) หาชื่อเว็บจริง (ตรงทุกตัวอักษร) ที่ตามด้วยตัวเลข — ไล่จากซ้ายไปขวา
+    used = [False] * len(text)                     # ตัวอักษรที่ถูกใช้เป็นคำตอบที่ถูกต้องแล้ว
+    i = 0
+    while i < len(text):
+        prev = text[i - 1] if i else ""
+        if prev and (_is_name_char(prev) or prev in "-–"):
+            i += 1                                 # อยู่กลางคำ → ไม่ใช่จุดเริ่มชื่อ
             continue
-        if token.lower() in _IGNORE_WORDS:
+        hit = None
+        for n in names:
+            if not text.startswith(n, i):
+                continue
+            end = i + len(n)
+            if end < len(text) and _is_name_char(text[end]):
+                continue                           # เป็นแค่ท่อนหน้าของคำที่ยาวกว่า เช่น K18 ใน K188X
+            m = _NUM_AFTER_NAME.match(text, end)
+            if m:
+                hit = (n, int(m.group(1)), m.end())
+                break
+        if hit:
+            n, num, stop = hit
+            found[n] = num                         # ชื่อเดิมซ้ำในข้อความเดียว → ใช้ตัวหลังสุด
+            for k in range(i, stop):
+                used[k] = True
+            i = stop
+        else:
+            i += 1
+
+    # 2) ส่วนที่เหลือ: คำที่ตามด้วยตัวเลข แต่ไม่ตรงกับชื่อเว็บไหนเลย = พิมพ์ชื่อผิด
+    rest = "".join(" " if used[k] else c for k, c in enumerate(text))
+    for w in _WORD_RE.finditer(rest):
+        token, start = w.group(0), w.start()
+        if start and rest[start - 1] in "-–":
             continue
+        if not _NUM_AFTER_NAME.match(rest, w.end()):
+            glued = _WORD_NUM_GLUED.match(token)
+            if not glued:
+                continue                           # ไม่มีตัวเลขตาม → ไม่ใช่คำตอบ (ข้อความทั่วไป)
+            token = glued.group(1)                 # "mk8-15" → ชื่อ "mk8"
+        if not any(c.isalpha() for c in token) or token.lower() in _IGNORE_WORDS:
+            continue                               # ตัวเลขล้วน / คำว่า chat → ไม่ใช่ชื่อเว็บ
         guess = by_lower.get(token.lower())
         if not guess:
-            close = difflib.get_close_matches(token.upper(), [n.upper() for n in web_names], n=1, cutoff=0.6)
+            close = difflib.get_close_matches(token.upper(), [n.upper() for n in web_names if n], n=1, cutoff=0.6)
             guess = by_lower.get(close[0].lower()) if close else None
         if all(t != token for t, _ in invalid):
             invalid.append((token, guess))
@@ -397,9 +453,22 @@ class ChatCount:
         if self.load_employees and not self.get_employees():
             await self.load_employees()
 
+        # สีเว็บ ({สี} ในรายงาน) → หน้านับแชท → แท็บเว็บ (chatcount_settings.webs) เหมือนเดิม
         res = await self._db(lambda: self.db.from_(SETTINGS_TABLE).select("webs").eq("id", 1).execute())
         self.webs = (res.data or [{}])[0].get("webs") or []
-        self.web_names = web_name_list(self.webs)
+        # รายชื่อเว็บ → ตั้งค่าระบบ → รายการเว็บ (settings.team_list) ตัวจริงที่เดียวกับหน้าเว็บ K36
+        # (ไม่พึ่งสำเนาในหน้านับแชท ที่อาจคัดลอกไม่สำเร็จ) — อ่านไม่ได้/ว่าง → ใช้รายชื่อจากหน้านับแชทแทน
+        names: list[str] = []
+        try:
+            tl = await self._db(lambda: self.db.from_("settings").select("value").eq("key", "team_list").execute())
+            names = team_list_names(((tl.data or [{}])[0] or {}).get("value"))
+        except Exception as e:
+            logger.warning(f"[CHATCOUNT] อ่านรายการเว็บจากตั้งค่าระบบไม่ได้ ({e}) → ใช้รายชื่อจากหน้านับแชท")
+        if not names:
+            names = web_name_list(self.webs)
+        if names != self.web_names:
+            logger.info(f"[CHATCOUNT] รายชื่อเว็บ ({len(names)}): {', '.join(names)}")
+        self.web_names = names
 
         if time_module.time() - self._last_channel_publish > CHANNEL_PUBLISH_EVERY:
             await self.publish_channels()
@@ -556,7 +625,7 @@ class ChatCount:
                         logger.error(f"[CHATCOUNT] create round error: {e}")
 
     def round_from_schedule(self, s: dict, round_date: str, trigger: str) -> dict:
-        all_webs = web_name_list(self.webs)
+        all_webs = list(self.web_names)            # รายการเว็บจากตั้งค่าระบบ K36 (ตัวเดียวกับที่ใช้รับคำตอบ)
         return {
             "schedule_id": int(s["id"]),
             "trigger": trigger,
@@ -678,7 +747,9 @@ class ChatCount:
                 pass
             return True
 
-        found, invalid = parse_reply(message.content or "", self.web_names)
+        # ชื่อที่รับได้ = รายการเว็บตอนนี้ + เว็บที่รอบนี้ถาม (เผื่อเปลี่ยนชื่อเว็บระหว่างรอบ)
+        known = list(dict.fromkeys([*self.web_names, *(rnd.get("expected_webs") or [])]))
+        found, invalid = parse_reply(message.content or "", known)
         names_hint = " ".join(f"`{w}`" for w in (rnd.get("expected_webs") or self.web_names))
 
         if invalid:

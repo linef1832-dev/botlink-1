@@ -13,6 +13,7 @@
 | `bot/chat_count.py` | ระบบนับแชท |
 | `bot/nick.py` | ชื่อเล่นพนักงาน: สีเว็บวันนี้ (จากตารางหน้าที่ K36 — แผนกที่เปิดงานรองแสดง 2 สี, ตั้งรวมแสดงทุกเว็บ) + อีโมจิพัก + ทะเบียนกะ/เว็บ/แผนก |
 | `bot/test_nick.py` | เทสทะเบียน + การหาเว็บ (`python bot/test_nick.py`) |
+| `bot/test_chat_count.py` | เทสการอ่านคำตอบนับแชท (`python bot/test_chat_count.py`) |
 | `sql/enable_realtime.sql` | เปิด Realtime ให้ตารางที่บอทฟัง (รันครั้งเดียว) |
 | `bot/auth.py` | รันครั้งเดียวเพื่อสร้าง `TELEGRAM_SESSION` (`python bot/auth.py`) |
 | `Dockerfile` + `railway.json` | deploy บน Railway |
@@ -21,6 +22,9 @@
 
 บอทไม่ฝังรายชื่อกะ เว็บ แผนก ไว้ในโค้ดแล้ว — อ่านจากตาราง `settings` (`shifts`, `open_time_*`, `close_time_*`, `team_list`, `departments`, `roster_tabs`)
 และสีเว็บจากหน้านับแชท (`chatcount_settings.webs`) เพิ่ม/ลบ/เปลี่ยนชื่อที่หน้าเว็บแล้วบอทตามเอง
+
+นับแชทใช้รายชื่อเว็บจาก `settings.team_list` (ตั้งค่าระบบ → รายการเว็บ) โดยตรง — ชื่อเว็บเป็นแบบไหนก็ได้ (เช่น `J-88`, `88VIP`)
+พนักงานต้องตอบชื่อให้ตรงทุกตัวอักษร (รวมตัวพิมพ์ใหญ่/เล็ก) · สี `{สี}` ในรายงานยังมาจากหน้านับแชทเหมือนเดิม
 
 บอททำงาน "ตอนมีเหตุ" ไม่วนเช็ค:
 - แอดมินกดบันทึกในเว็บ → Supabase Realtime ส่งสัญญาณ → โหลดเฉพาะส่วนที่เปลี่ยน (ตาราง `settings` / `users` / `chatcount_settings`)
