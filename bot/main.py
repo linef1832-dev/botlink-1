@@ -2136,7 +2136,7 @@ async def start_telegram(on_activity):
     @client.on(events.MessageDeleted())
     async def deleted_handler(event):
         try:
-            if adjust_refs is not None and adjust_refs.groups:
+            if adjust_refs is not None and (adjust_refs.groups or adjust_refs.dests):
                 await adjust_refs.on_deleted(getattr(event, "chat_id", None), list(getattr(event, "deleted_ids", []) or []))
         except Exception as e:
             logger.error(f"[ADJUST] Error handling deleted message: {e}")

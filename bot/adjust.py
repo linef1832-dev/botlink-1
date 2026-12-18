@@ -31,6 +31,7 @@ import nick as nickname
 logger = logging.getLogger("adjust")
 
 REFS_TABLE = "adjust_refs"
+DEST_TABLE = "adjust_dest_seen"
 GROUPS_TABLE = "adjust_groups"
 PREFIX_KEY = "adjust_prefixes"
 BUCKET = "adjust-images"
@@ -193,7 +194,8 @@ class AdjustRefs:
         self.staff_name = staff_name
         self.status_event = status_event
 
-        self.groups: dict[str, dict] = {}            # chat_id (normalize) → {web, name, raw}
+        self.groups: dict[str, dict] = {}            # กลุ่มต้นทาง: chat_id (normalize) → {web, name, raw}
+        self.dests: dict[str, dict] = {}             # กลุ่มปลายทาง (Forward ไปทำรายการ): chat_id → {web, name, raw}
         self.prefixes: list[str] = list(DEFAULT_PREFIXES)
         self.ref_re = build_ref_re(self.prefixes)
         self.config_loaded = False
@@ -210,7 +212,7 @@ class AdjustRefs:
         return await asyncio.to_thread(fn)
 
     def is_group(self, chat_id: str) -> bool:
-        return bool(chat_id) and chat_id in self.groups
+        return bool(chat_id) and (chat_id in self.groups or chat_id in self.dests)
 
     def _msg_lock(self, chat_id: str, msg_id: int) -> asyncio.Lock:
         k = (chat_id, int(msg_id))
@@ -236,25 +238,27 @@ class AdjustRefs:
         if not self.db:
             return
         try:
-            g = await self._db(lambda: self.db.from_(GROUPS_TABLE).select("web, chat_id, name, active").execute())
+            g = await self._db(lambda: self.db.from_(GROUPS_TABLE).select("web, chat_id, name, active, kind").execute())
             p = await self._db(lambda: self.db.from_("settings").select("value").eq("key", PREFIX_KEY).execute())
         except Exception as e:
             if not self.config_loaded:
                 logger.warning(f"[ADJUST] โหลดตั้งค่าไม่ได้ (ยังไม่ได้สร้างตาราง?): {e}")
             return
         groups: dict[str, dict] = {}
+        dests: dict[str, dict] = {}
         for r in g.data or []:
             if r.get("active") is False:
                 continue
             cid = self.norm(r.get("chat_id"))
             web = str(r.get("web") or "").strip()
             if cid and web:
-                groups[cid] = {"web": web, "name": r.get("name") or "", "raw": str(r.get("chat_id") or "").strip()}
+                info = {"web": web, "name": r.get("name") or "", "raw": str(r.get("chat_id") or "").strip()}
+                (dests if r.get("kind") == "dest" else groups)[cid] = info
         raw = ((p.data or [{}])[0] or {}).get("value") if p.data else None
         prefixes = parse_prefixes(raw) if raw is not None else list(DEFAULT_PREFIXES)
-        if groups != self.groups or prefixes != self.prefixes or not self.config_loaded:
-            logger.info(f"[ADJUST] ฟัง {len(groups)} กลุ่ม · ตัวขึ้นต้น {', '.join(prefixes) or '-'}")
-        self.groups, self.prefixes = groups, prefixes
+        if groups != self.groups or dests != self.dests or prefixes != self.prefixes or not self.config_loaded:
+            logger.info(f"[ADJUST] ฟังกลุ่มต้นทาง {len(groups)} · ปลายทาง {len(dests)} · ตัวขึ้นต้น {', '.join(prefixes) or '-'}")
+        self.groups, self.dests, self.prefixes = groups, dests, prefixes
         self.ref_re = build_ref_re(prefixes)
         self.config_loaded = True
 
@@ -307,6 +311,9 @@ class AdjustRefs:
     async def on_new_message(self, msg, raw_chat_id) -> int:
         """ข้อความใหม่ (สด หรือเก็บตกย้อนหลัง) → คืนจำนวนเลขที่บันทึกใหม่"""
         chat_id = self.norm(raw_chat_id)
+        if chat_id in self.dests:
+            await self.on_dest_message(msg, raw_chat_id)
+            return 0
         g = self.groups.get(chat_id)
         if not g or msg is None:
             return 0
@@ -314,6 +321,12 @@ class AdjustRefs:
         found = extract_refs(text, self.ref_re)
         if not found:
             return 0
+        n = await self._save_source(msg, raw_chat_id, chat_id, g, text, found)
+        if n:
+            await self._apply_dest_seen([r for r, _ in found])    # เคย Forward ไปปลายทางก่อนแล้ว → ดำเนินการแล้วเลย
+        return n
+
+    async def _save_source(self, msg, raw_chat_id, chat_id: str, g: dict, text: str, found) -> int:
         async with self._msg_lock(chat_id, msg.id):
             refs = [r for r, _ in found]
             try:
@@ -355,6 +368,9 @@ class AdjustRefs:
 
     async def on_edited_message(self, msg, raw_chat_id) -> None:
         chat_id = self.norm(raw_chat_id)
+        if chat_id in self.dests and msg is not None:
+            await self.on_dest_message(msg, raw_chat_id)     # แก้ข้อความในกลุ่มปลายทางแล้วมีเลข = นับว่าส่งแล้ว
+            return
         if chat_id not in self.groups or msg is None:
             return
         async with self._msg_lock(chat_id, msg.id):
@@ -401,6 +417,8 @@ class AdjustRefs:
         if not ids:
             return
         chat_id = self.norm(raw_chat_id) if raw_chat_id is not None else ""
+        if chat_id in self.dests or not chat_id:
+            await self.on_dest_deleted(chat_id, ids)
         if chat_id and chat_id not in self.groups:
             return
         try:
@@ -420,6 +438,121 @@ class AdjustRefs:
             if await self._patch(r["id"], {"deleted": True, "deleted_at": now_iso}):
                 logger.info(f"[ADJUST] 🗑️ ข้อความของ {r['ref']} ถูกลบ")
 
+    # ---------------- กลุ่มปลายทาง (✅ ดำเนินการแล้ว) ----------------
+    async def on_dest_message(self, msg, raw_chat_id) -> int:
+        """ข้อความในกลุ่มปลายทาง (ปกติ Forward มา) ที่มีเลข → บันทึกว่าเห็น + เลขนั้นเป็น ✅ ดำเนินการแล้ว"""
+        chat_id = self.norm(raw_chat_id)
+        g = self.dests.get(chat_id)
+        if not g or msg is None:
+            return 0
+        found = extract_refs(self._msg_text(msg), self.ref_re)
+        if not found:
+            return 0
+        sender_name, _ = await self._sender(msg)
+        dt = getattr(msg, "date", None)
+        seen = {"web": g["web"], "chat_id": chat_id, "message_id": int(msg.id), "sender_name": sender_name or None,
+                "msg_link": tg_link(peer_id(str(raw_chat_id), chat_id), msg.id),
+                "seen_at": dt.isoformat() if dt else datetime.now(timezone.utc).isoformat()}
+        rows = [{**seen, "ref": r} for r, _ in found]
+        try:
+            await self._db(lambda: self.db.from_(DEST_TABLE).upsert(
+                rows, on_conflict="chat_id,message_id,ref", ignore_duplicates=True).execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] บันทึกเลขในกลุ่มปลายทางไม่สำเร็จ: {e}")
+        n = 0
+        for r, _ in found:
+            n += await self._mark_done(r, {**seen, "ref": r})
+        return n
+
+    async def _apply_dest_seen(self, refs: list[str]) -> None:
+        try:
+            res = await self._db(lambda: self.db.from_(DEST_TABLE).select("*").in_("ref", refs)
+                                 .eq("deleted", False).order("id").execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] เช็คกลุ่มปลายทางไม่ได้: {e}")
+            return
+        first: dict[str, dict] = {}
+        for d in res.data or []:
+            first.setdefault(d["ref"], d)
+        for ref, d in first.items():
+            await self._mark_done(ref, d)
+
+    async def _mark_done(self, ref: str, seen: dict) -> int:
+        try:
+            res = await self._db(lambda: self.db.from_(REFS_TABLE).select("*").eq("ref", ref).execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] อ่านเลข {ref} ไม่ได้: {e}")
+            return 0
+        rows = res.data or []
+        if not rows or rows[0].get("status") == "done":
+            return 0                                   # ยังไม่เคยเห็นในกลุ่มต้นทาง (จะจับคู่ตอนเห็น) / ดำเนินการแล้ว
+        row = rows[0]
+        patch = {"status": "done", "done_at": seen.get("seen_at") or datetime.now(timezone.utc).isoformat(),
+                 "done_by": seen.get("sender_name"), "done_link": seen.get("msg_link"),
+                 "done_chat_id": seen.get("chat_id"), "done_message_id": seen.get("message_id"),
+                 "done_web": seen.get("web"), "assign_note": None}
+        if not await self._patch(row["id"], patch):
+            return 0
+        self._wait_tried.pop(row["id"], None)
+        wrong = seen.get("web") and row.get("web") and str(seen["web"]).lower() != str(row["web"]).lower()
+        logger.info(f"[ADJUST] ✅ {ref} ดำเนินการแล้ว (Forward โดย {seen.get('sender_name') or '?'})"
+                    + (f" ⚠️ ไปกลุ่มปลายทางของ {seen['web']} แต่เลขเป็นของ {row['web']}" if wrong else ""))
+        if row.get("status") == "assigned":
+            await self._react_done(row)
+        return 1
+
+    async def _react_done(self, row: dict) -> None:
+        try:
+            ch = self.bot.get_channel(int(row.get("assigned_channel_id") or 0))
+            if ch is not None and row.get("assigned_message_id"):
+                m = await ch.fetch_message(int(row["assigned_message_id"]))
+                await m.add_reaction("✅")
+        except Exception as e:
+            logger.debug(f"[ADJUST] ติด ✅ ที่ข้อความมอบหมายไม่ได้: {e}")
+
+    async def on_dest_deleted(self, chat_id: str, ids: list[int]) -> None:
+        """ข้อความในกลุ่มปลายทางถูกลบ → ถ้าเป็นข้อความที่ทำให้เลข "ดำเนินการแล้ว" และไม่มีข้อความอื่นของเลขนั้นเหลือ → กลับเป็นรอตรวจ"""
+        try:
+            q = self.db.from_(DEST_TABLE).select("*").in_("message_id", ids).eq("deleted", False)
+            if chat_id:
+                q = q.eq("chat_id", chat_id)
+            res = await self._db(lambda: q.execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] เช็คข้อความที่ถูกลบในกลุ่มปลายทางไม่ได้: {e}")
+            return
+        seen = [d for d in (res.data or []) if chat_id or (d.get("chat_id") in self.dests and not d.get("msg_link"))]
+        if not seen:
+            return
+        try:
+            await self._db(lambda: self.db.from_(DEST_TABLE).update({"deleted": True})
+                           .in_("id", [d["id"] for d in seen]).execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] บันทึกข้อความปลายทางที่ถูกลบไม่สำเร็จ: {e}")
+            return
+        for ref in sorted({d["ref"] for d in seen}):
+            try:
+                r = await self._db(lambda: self.db.from_(REFS_TABLE).select("*").eq("ref", ref).execute())
+                rest = await self._db(lambda: self.db.from_(DEST_TABLE).select("*").eq("ref", ref)
+                                      .eq("deleted", False).order("id").execute())
+            except Exception:
+                continue
+            row = (r.data or [None])[0]
+            if not row or row.get("status") != "done":
+                continue
+            gone_here = any(str(d["chat_id"]) == str(row.get("done_chat_id")) and int(d["message_id"]) == int(row.get("done_message_id") or 0) for d in seen)
+            if not gone_here:
+                continue
+            other = (rest.data or [None])[0]
+            if other:                                  # ยังมีอีกข้อความในกลุ่มปลายทาง → ชี้ไปอันนั้นแทน
+                await self._patch(row["id"], {"done_by": other.get("sender_name"), "done_link": other.get("msg_link"),
+                                              "done_chat_id": other.get("chat_id"), "done_message_id": other.get("message_id"),
+                                              "done_web": other.get("web"), "done_at": other.get("seen_at")})
+                continue
+            await self._patch(row["id"], {"status": "pending", "done_at": None, "done_by": None, "done_link": None,
+                                          "done_chat_id": None, "done_message_id": None, "done_web": None,
+                                          "assign_note": "ข้อความที่ Forward ไปกลุ่มปลายทางถูกลบ — อาจยังไม่ได้ทำรายการ ตรวจอีกครั้ง"})
+            logger.info(f"[ADJUST] ↩️ {ref}: ข้อความในกลุ่มปลายทางถูกลบ → กลับเป็นรอตรวจ")
+
     async def _patch(self, rid: int, patch: dict) -> bool:
         try:
             await self._db(lambda: self.db.from_(REFS_TABLE).update(patch).eq("id", rid).execute())
@@ -432,14 +565,15 @@ class AdjustRefs:
     async def backfill(self) -> None:
         """ข้อความใหม่ระหว่างบอทปิด + ข้อความเก่าที่ถูกแก้/ลบระหว่างบอทปิด"""
         client = self.get_tg_client()
-        if client is None or not self.groups:
+        if client is None or not (self.groups or self.dests):
             return
         if self._backfilled_for is client:
             return
         self._backfilled_for = client
         since = datetime.now(timezone.utc) - timedelta(hours=BACKFILL_HOURS)
         added = 0
-        for chat_id, g in list(self.groups.items()):
+        # กลุ่มต้นทางก่อน แล้วค่อยกลุ่มปลายทาง (เลขที่เพิ่งเห็นจะได้จับคู่กับที่ Forward ไปแล้วทันที)
+        for chat_id, g in [*self.groups.items(), *self.dests.items()]:
             ent = peer_id(g.get("raw"), chat_id)
             try:
                 async for m in client.iter_messages(ent, limit=500):
@@ -475,6 +609,25 @@ class AdjustRefs:
                             edited += 1
                     if gone:
                         await self.on_deleted(ent, gone)
+                        deleted += len(gone)
+            # ข้อความในกลุ่มปลายทางที่ถูกลบตอนบอทปิด
+            res = await self._db(lambda: self.db.from_(DEST_TABLE).select("chat_id, message_id")
+                                 .eq("deleted", False).gte("seen_at", cutoff).execute())
+            dmap: dict[str, set[int]] = {}
+            for r in res.data or []:
+                dmap.setdefault(r["chat_id"], set()).add(int(r["message_id"]))
+            for chat_id, mids in dmap.items():
+                g = self.dests.get(chat_id)
+                if not g:
+                    continue
+                ent = peer_id(g.get("raw"), chat_id)
+                ids = sorted(mids)
+                for i in range(0, len(ids), 100):
+                    part = ids[i:i + 100]
+                    got = await client.get_messages(ent, ids=part)
+                    gone = [mid for mid, m in zip(part, got) if m is None]
+                    if gone:
+                        await self.on_dest_deleted(chat_id, gone)
                         deleted += len(gone)
         except Exception as e:
             logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบย้อนหลังไม่ได้: {e}")

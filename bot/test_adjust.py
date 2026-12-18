@@ -133,13 +133,15 @@ class Q:
     def execute(self):
         rows = self.db.tables.setdefault(self.t, [])
         if self.op == "upsert":
+            keys = (self.kw.get("on_conflict") or "ref").split(",")
             for r in (self.payload if isinstance(self.payload, list) else [self.payload]):
-                if any(x["ref"] == r["ref"] for x in rows):
+                if any(all(x.get(k) == r.get(k) for k in keys) for x in rows):
                     continue
                 self.db.seq += 1
-                rows.append({"id": self.db.seq, "status": "pending", "edited": False, "deleted": False,
-                             "image_expired": False, "edited_from": None, "edited_after": None,
-                             "assign_to": None, "assign_note": None, **r})
+                base = {"deleted": False} if self.t == "adjust_dest_seen" else {
+                    "status": "pending", "edited": False, "deleted": False, "image_expired": False,
+                    "edited_from": None, "edited_after": None, "assign_to": None, "assign_note": None}
+                rows.append({"id": self.db.seq, **base, **r})
             return Res([])
         hit = [r for r in rows if all(f(r) for f in self.f)]
         if self.op == "update":
@@ -205,6 +207,9 @@ class Sent:
     async def reply(self, text, **kw):
         self.replies.append(text)
 
+    async def add_reaction(self, e):
+        self.reactions = getattr(self, "reactions", []) + [e]
+
 
 class Ch:
     def __init__(self, cid, name):
@@ -254,6 +259,9 @@ def make(db, members):
                       staff_name=lambda d: NAMES.get(str(d)))
     ar.groups = {"1234567890": {"web": "Jun88", "name": "Jun88-88OK", "raw": "-1001234567890"},
                  "555": {"web": "MK8", "name": "MK8 basic", "raw": "-555"}}
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "Jun88 ทำรายการ", "raw": "-1008880000001"},
+                "8880000002": {"web": "Jun88", "name": "Jun88 ทำรายการ 2", "raw": "-1008880000002"},
+                "8880000003": {"web": "MK8", "name": "MK8 ทำรายการ", "raw": "-1008880000003"}}
     ar.prefixes = ["MKD", "BD"]
     ar.ref_re = A.build_ref_re(ar.prefixes)
     ar.config_loaded = True
@@ -391,12 +399,78 @@ async def scenario():
     check("old image removed", (r["image_path"] in db.files, r["image_expired"], r["image_url"], r["msg_time"] < old or True), (False, True, None, True))
     check("new image kept", refs()["BD20261218172345NEWW"]["image_path"] in db.files, True)
 
+    # ================= กลุ่มปลายทาง → ✅ ดำเนินการแล้ว =================
+    D1, D2, D3 = -1008880000001, -1008880000002, -1008880000003
+    await ar.on_new_message(Msg(70, "BD70000000000000"), -1001234567890)
+    await ar.on_new_message(Msg(500, "BD70000000000000", sender="FWD-KAI"), D1)      # Forward เข้าปลายทาง
+    r = refs()["BD70000000000000"]
+    check("forward → done", (r["status"], r["done_by"], r["done_web"], r["done_link"]),
+          ("done", "FWD-KAI", "Jun88", "https://t.me/c/8880000001/500"))
+    check("dest message not saved as new ref", len([x for x in db.tables["adjust_refs"] if x["chat_id"] == "8880000001"]), 0)
+    # Forward ก่อนที่บอทจะเห็นในกลุ่มต้นทาง
+    await ar.on_new_message(Msg(501, "BD71000000000000"), D1)
+    check("early forward: nothing yet", "BD71000000000000" in refs(), False)
+    await ar.on_new_message(Msg(71, "BD71000000000000"), -1001234567890)
+    check("early forward matched", refs()["BD71000000000000"]["status"], "done")
+    # มอบหมายแล้ว → Forward → done + ✅ ที่ข้อความใน Discord
+    await ar.on_new_message(Msg(72, "BD72000000000000"), -1001234567890)
+    db.from_("adjust_refs").update({"status": "assign", "assign_to": None}).eq("ref", "BD72000000000000").execute()
+    await ar.process_assignments()
+    r = refs()["BD72000000000000"]
+    room = ROOM1 if r["assigned_to"] == "1" else ROOM2 if r["assigned_to"] == "2" else ROOM1
+    amsg = room._msgs[int(r["assigned_message_id"])]
+    await ar.on_new_message(Msg(502, "fwd: BD72000000000000"), D2)
+    check("assigned → done + reaction", (refs()["BD72000000000000"]["status"], getattr(amsg, "reactions", [])), ("done", ["✅"]))
+    # รอคนว่าง → Forward → done (บอทไม่ส่งซ้ำ)
+    await ar.on_new_message(Msg(73, "BD73000000000000"), -1001234567890)
+    ON_BREAK.update({"1", "2", "5"})
+    db.from_("adjust_refs").update({"status": "assign"}).eq("ref", "BD73000000000000").execute()
+    await ar.process_assignments()
+    check("waiting first", refs()["BD73000000000000"]["status"], "waiting")
+    await ar.on_new_message(Msg(503, "BD73000000000000"), D1)
+    ON_BREAK.clear(); ar._wait_tried.clear()
+    await ar.process_assignments()
+    check("waiting → done, not assigned after", (refs()["BD73000000000000"]["status"], refs()["BD73000000000000"].get("assigned_to")), ("done", None))
+    # ส่งผิดเว็บ
+    await ar.on_new_message(Msg(74, "BD74000000000000"), -1001234567890)
+    await ar.on_new_message(Msg(504, "BD74000000000000"), D3)
+    r = refs()["BD74000000000000"]
+    check("wrong web flagged", (r["status"], r["web"], r["done_web"]), ("done", "Jun88", "MK8"))
+    # แก้ข้อความในปลายทางแล้วมีเลข
+    await ar.on_new_message(Msg(75, "BD75000000000000"), -1001234567890)
+    await ar.on_new_message(Msg(505, "ลืมใส่เลข"), D1)
+    await ar.on_edited_message(Msg(505, "BD75000000000000"), D1)
+    check("dest edit adds ref → done", refs()["BD75000000000000"]["status"], "done")
+    # ลบข้อความปลายทาง (มีอันเดียว) → กลับเป็นรอตรวจ
+    await ar.on_deleted(D1, [500])
+    r = refs()["BD70000000000000"]
+    check("dest deleted → pending", (r["status"], r["done_by"], "ถูกลบ" in (r["assign_note"] or "")), ("pending", None, True))
+    # Forward 2 ที่ แล้วลบที่แรก → ยังดำเนินการแล้ว (ชี้ไปอีกอัน)
+    await ar.on_new_message(Msg(506, "BD70000000000000"), D1)
+    await ar.on_new_message(Msg(507, "BD70000000000000", sender="FWD-2"), D2)
+    await ar.on_deleted(D1, [506])
+    r = refs()["BD70000000000000"]
+    check("dest deleted but other copy → still done", (r["status"], r["done_chat_id"], r["done_by"]), ("done", "8880000002", "FWD-2"))
+    # ลบข้อความอื่นในปลายทางที่ไม่เกี่ยว → ไม่กระทบ
+    await ar.on_deleted(D1, [999999])
+    check("unrelated delete ignored", refs()["BD71000000000000"]["status"], "done")
+    # done ไม่ถูกเตือนก่อนเลิกกะ
+    seen_ids2 = {m.id for m in ROOM1.sent + ROOM2.sent}
+    ar._reminded.clear()
+    await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
+    rem = [m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_ids2]
+    check("done not in reminder", any("BD71000000000000" in m or "BD72000000000000" in m for m in rem), False)
+
     # --- ตั้งค่าโหลดจากฐานข้อมูล ---
-    db.tables["adjust_groups"] = [{"web": "Jun88", "chat_id": "-1001234567890", "name": "g1", "active": True},
-                                  {"web": "MK8", "chat_id": "777", "name": "off", "active": False}]
+    db.tables["adjust_groups"] = [{"web": "Jun88", "chat_id": "-1001234567890", "name": "g1", "active": True, "kind": "source"},
+                                  {"web": "MK8", "chat_id": "777", "name": "off", "active": False},
+                                  {"web": "Jun88", "chat_id": "-1008880000001", "name": "d1", "active": True, "kind": "dest"},
+                                  {"web": "Jun88", "chat_id": "-1008880000002", "name": "d2", "active": True, "kind": "dest"}]
     db.tables["settings"] = [{"key": "adjust_prefixes", "value": '["BD","NEWX"]'}]
     await ar.load_config()
     check("config groups", (list(ar.groups), ar.prefixes), (["1234567890"], ["NEWX", "BD"]))
+    check("config dests (many per web)", sorted(ar.dests), ["8880000001", "8880000002"])
+    check("is_group covers dest", ar.is_group("8880000002"), True)
 
 
 asyncio.run(scenario())
