@@ -16,6 +16,7 @@ import discord
 from supabase import create_client, Client as SupabaseClient
 
 from chat_count import ChatCount, spawn, delete_messages_safely, merge_team_emojis, TH_TZ
+from adjust import AdjustRefs
 import nick as nickname
 
 # เวลาใน log เป็นเวลาไทย (เดิมเป็นเวลา server = UTC) และพิมพ์ออก stdout
@@ -1677,6 +1678,16 @@ chat_count: ChatCount | None = (
     if supabase else None
 )
 
+# 💰 ปรับยอดเข้าบริษัท — ตั้งค่าในหน้า K36 ยอด & ตรวจสอบ → ปรับยอดเข้าบริษัท (ดู bot/adjust.py)
+adjust_refs: AdjustRefs | None = (
+    AdjustRefs(discord_bot, supabase, lambda: TG_CLIENT, norm_chat_id,
+               get_today_web=lambda: TODAY_WEB, get_employees=lambda: EMPLOYEES,
+               is_on_break=lambda did: any(i.get("discord_id") == str(did) for i in OUT_INFO.values()),
+               is_destination=is_destination, staff_name=staff_name_by_discord,
+               status_event=lambda m: bot_status_event(m))
+    if supabase else None
+)
+
 
 # ── 🧹 ล้างข้อความแจ้งพักเก่า ─────────────────────────────────────────
 KEEP_OPEN_BREAK_HOURS = 3   # ข้อความ "ไป..." ที่ยังไม่มีคู่ "กลับที่นั่ง" และใหม่กว่านี้ = อาจยังพักอยู่ → เก็บไว้
@@ -2095,9 +2106,14 @@ async def start_telegram(on_activity):
             # ไม่ต้องเรียก get_chat() (ซึ่งบางครั้งต้องยิงถาม Telegram กลับไป) ทุกข้อความ
             chat_id = norm_chat_id(getattr(event, "chat_id", None))
 
+            # 💰 กลุ่มของเว็บ (ปรับยอดเข้าบริษัท) — ทำแยก ไม่ให้ช้า/พังไปถึงระบบเช็คอิน
+            is_adjust = adjust_refs is not None and adjust_refs.is_group(chat_id)
+            if is_adjust:
+                spawn(adjust_refs.on_new_message(event.message, event.chat_id))
+
             group = GROUPS_BY_CHAT.get(chat_id)
             if not group:
-                if not getattr(event, "is_private", False):
+                if not is_adjust and not getattr(event, "is_private", False):
                     await log_unknown_chat(event, chat_id)
                 return
 
@@ -2108,6 +2124,22 @@ async def start_telegram(on_activity):
             await tg_mark_seen(getattr(event.message, "date", None), flush=handled)
         except Exception as e:
             logger.error(f"Error handling Telegram message: {e}")
+
+    @client.on(events.MessageEdited())
+    async def edited_handler(event):
+        try:
+            if adjust_refs is not None and adjust_refs.is_group(norm_chat_id(getattr(event, "chat_id", None))):
+                await adjust_refs.on_edited_message(event.message, event.chat_id)
+        except Exception as e:
+            logger.error(f"[ADJUST] Error handling edited message: {e}")
+
+    @client.on(events.MessageDeleted())
+    async def deleted_handler(event):
+        try:
+            if adjust_refs is not None and adjust_refs.groups:
+                await adjust_refs.on_deleted(getattr(event, "chat_id", None), list(getattr(event, "deleted_ids", []) or []))
+        except Exception as e:
+            logger.error(f"[ADJUST] Error handling deleted message: {e}")
 
     # ข้อความที่พลาดไประหว่างบอทรีสตาร์ท/deploy (เช่น กด "กลับที่นั่ง" ตอนบอทปิดอยู่) → เก็บตกให้ก่อนเริ่มฟังของใหม่
     try:
@@ -2609,6 +2641,8 @@ async def main():
         logger.warning(f"[STATUS] ตั้ง signal handler ไม่ได้: {e}")
     if discord_token and chat_count is not None:
         tasks.append(asyncio.create_task(chat_count.run()))
+    if discord_token and adjust_refs is not None:
+        tasks.append(asyncio.create_task(adjust_refs.run()))
     else:
         logger.warning("[CHATCOUNT] นับแชทปิดอยู่ (ต้องมีทั้ง DISCORD_BOT_TOKEN และ SUPABASE_URL/KEY)")
 
