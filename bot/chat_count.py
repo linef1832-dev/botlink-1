@@ -152,6 +152,34 @@ def team_list_names(raw) -> list[str]:
     return web_name_list(raw)
 
 
+def merge_team_emojis(team_raw, cc_webs) -> list[dict]:
+    """จุดสีประจำเว็บ [{name, emoji}] — ตั้งค่าระบบ → รายการเว็บ (team_list[].emoji) ก่อน
+    เว็บที่ยังไม่มีช่อง emoji ในรายการเว็บ (ยังไม่เคยตั้งที่นั่น) → ใช้ค่าเดิมจากหน้านับแชท (chatcount_settings.webs)
+    emoji = "" แปลว่าตั้งใจไม่ใส่สี"""
+    out: list[dict] = []
+    for w in cc_webs or []:
+        if isinstance(w, dict) and str(w.get("name") or "").strip():
+            out.append({"name": str(w["name"]).strip(), "emoji": str(w.get("emoji") or "").strip()})
+    if isinstance(team_raw, str):
+        try:
+            team_raw = json.loads(team_raw) if team_raw.strip() else None
+        except ValueError:
+            team_raw = None
+    for t in team_raw if isinstance(team_raw, list) else []:
+        if not isinstance(t, dict) or t.get("emoji") is None:
+            continue
+        name = str(t.get("name") or "").strip()
+        if not name:
+            continue
+        emo = str(t.get("emoji") or "").strip()
+        hit = next((x for x in out if x["name"].lower() == name.lower()), None)
+        if hit:
+            hit["name"], hit["emoji"] = name, emo
+        else:
+            out.append({"name": name, "emoji": emo})
+    return out
+
+
 def web_name_list(webs: list) -> list[str]:
     out = []
     for w in webs or []:
@@ -357,6 +385,7 @@ class ChatCount:
 
         self.webs: list = []
         self.web_names: list[str] = []
+        self.color_webs: list[dict] = []          # [{name, emoji}] จุดสีที่ใช้แทน {สี} ในรายงาน
         self.rounds: dict[int, dict] = {}
         self.msg_map: dict[int, int] = {}          # message_id คำถาม + สายรีพลาย → round_id
         # [FIX] สายรีพลาย (คำตอบพนักงาน / ข้อความ ✅ ของบอท) เก็บแยกไว้ ไม่ให้หายตอนสร้าง msg_map ใหม่ทุก 15 วิ
@@ -459,9 +488,11 @@ class ChatCount:
         # รายชื่อเว็บ → ตั้งค่าระบบ → รายการเว็บ (settings.team_list) ตัวจริงที่เดียวกับหน้าเว็บ K36
         # (ไม่พึ่งสำเนาในหน้านับแชท ที่อาจคัดลอกไม่สำเร็จ) — อ่านไม่ได้/ว่าง → ใช้รายชื่อจากหน้านับแชทแทน
         names: list[str] = []
+        team_raw = None
         try:
             tl = await self._db(lambda: self.db.from_("settings").select("value").eq("key", "team_list").execute())
-            names = team_list_names(((tl.data or [{}])[0] or {}).get("value"))
+            team_raw = ((tl.data or [{}])[0] or {}).get("value")
+            names = team_list_names(team_raw)
         except Exception as e:
             logger.warning(f"[CHATCOUNT] อ่านรายการเว็บจากตั้งค่าระบบไม่ได้ ({e}) → ใช้รายชื่อจากหน้านับแชท")
         if not names:
@@ -469,6 +500,8 @@ class ChatCount:
         if names != self.web_names:
             logger.info(f"[CHATCOUNT] รายชื่อเว็บ ({len(names)}): {', '.join(names)}")
         self.web_names = names
+        # จุดสี {สี}: ตั้งค่าระบบ → รายการเว็บ ก่อน · ยังไม่เคยตั้งที่นั่น → ค่าเดิมในหน้านับแชท
+        self.color_webs = merge_team_emojis(team_raw, self.webs)
 
         if time_module.time() - self._last_channel_publish > CHANNEL_PUBLISH_EVERY:
             await self.publish_channels()
@@ -856,7 +889,7 @@ class ChatCount:
                 if not ev["complete"] and not force:
                     return
 
-                text = build_report(rnd, ev, force, web_emoji_map(self.webs))
+                text = build_report(rnd, ev, force, web_emoji_map(self.color_webs or self.webs))
                 ok, err = await self._send_telegram(rnd.get("telegram_chat_id"), text)
                 if not ok:
                     if rnd.get("send_error") != err:

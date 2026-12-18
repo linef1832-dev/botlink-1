@@ -15,7 +15,7 @@ from telethon.errors import AuthKeyDuplicatedError
 import discord
 from supabase import create_client, Client as SupabaseClient
 
-from chat_count import ChatCount, spawn, delete_messages_safely, TH_TZ
+from chat_count import ChatCount, spawn, delete_messages_safely, merge_team_emojis, TH_TZ
 import nick as nickname
 
 # เวลาใน log เป็นเวลาไทย (เดิมเป็นเวลา server = UTC) และพิมพ์ออก stdout
@@ -498,7 +498,15 @@ async def load_today_webs() -> None:
         # อ่านสดทุกครั้ง (รอบนี้มาเพราะมีคนกดบันทึก — ค่าที่ระบบนับแชทจำไว้อาจยังเก่า)
         res = await sb(lambda: supabase.from_("chatcount_settings").select("webs").eq("id", 1).execute())
         webs = ((res.data or [{}])[0] or {}).get("webs")
-        WEB_EMOJI = nickname.web_emoji_map(webs)
+        # จุดสี: ตั้งค่าระบบ → รายการเว็บ (team_list[].emoji) ก่อน · ยังไม่เคยตั้งที่นั่น → ค่าเดิมในหน้านับแชท
+        # อ่าน team_list ไม่ได้ → ใช้แค่ค่าจากหน้านับแชท (เหมือนเดิม)
+        team_raw = None
+        try:
+            tl = await sb(lambda: supabase.from_("settings").select("value").eq("key", "team_list").execute())
+            team_raw = ((tl.data or [{}])[0] or {}).get("value")
+        except Exception as e:
+            logger.warning(f"[WEB_NICK] อ่านจุดสีจากรายการเว็บไม่ได้ ใช้ค่าจากหน้านับแชท: {e}")
+        WEB_EMOJI = nickname.web_emoji_map(merge_team_emojis(team_raw, webs))
         await sync_web_emoji_history()
     except Exception as e:
         logger.warning(f"[WEB_NICK] โหลดสีเว็บไม่ได้ ใช้ค่าเดิม: {e}")

@@ -65,5 +65,35 @@ check("team_list empty", team_list_names(""), [])
 check("team_list broken", team_list_names("{oops"), [])
 check("team_list not list", team_list_names(json.dumps({"a": 1})), [])
 
+# ---- จุดสี: รายการเว็บ (team_list.emoji) ก่อน → ค่าเดิมหน้านับแชท ----
+from chat_count import merge_team_emojis, web_emoji_map  # noqa: E402
+import nick  # noqa: E402
+
+cc = [{"name": "Jun88", "emoji": "🔵"}, {"name": "MK8", "emoji": "⚫️"}, {"name": "K188", "emoji": "🩷"}]
+# ยังไม่ย้าย (team_list ไม่มีช่อง emoji) → เหมือนเดิมทุกอย่าง
+old_tl = json.dumps([{"name": "Jun88", "system": "K36"}, {"name": "MK8", "system": "K36"}])
+check("no emoji field → cc unchanged", merge_team_emojis(old_tl, cc), cc)
+check("team_list unreadable → cc", merge_team_emojis(None, cc), cc)
+check("broken json → cc", merge_team_emojis("{x", cc), cc)
+# ย้ายแล้ว: team_list ชนะ · ว่าง = ไม่มีสี · เว็บใหม่ที่ไม่มีใน cc ได้สีจาก team_list
+new_tl = json.dumps([{"name": "Jun88", "emoji": "🟢"}, {"name": "MK8", "emoji": ""}, {"name": "J-88", "emoji": "🟤"},
+                     {"name": "K188"}])
+m = web_emoji_map(merge_team_emojis(new_tl, cc))
+check("team emoji wins", m.get("Jun88"), "🟢")
+check("empty = no colour", m.get("MK8"), "")
+check("new web from team", m.get("J-88"), "🟤")
+check("no field → cc kept", m.get("K188"), "🩷")
+check("case-insensitive override", merge_team_emojis(json.dumps([{"name": "JUN88", "emoji": "🟢"}]), cc)[0],
+      {"name": "JUN88", "emoji": "🟢"})
+check("empty cc", merge_team_emojis(new_tl, None)[0], {"name": "Jun88", "emoji": "🟢"})
+# ชื่อเล่น Discord (nick.web_emoji_map): ว่าง = ไม่มีสี, ไม่มีทั้งคู่ = ค่าเริ่มต้น, 🩷 → ⭕
+nm = nick.web_emoji_map(merge_team_emojis(new_tl, cc))
+check("nick team emoji", nm.get("jun88"), "🟢")
+check("nick empty → none", nm.get("mk8"), None)
+check("nick new web", nm.get("j-88"), "🟤")
+check("nick pink fallback", nm.get("k188"), "⭕")
+check("nick default for unlisted", nm.get("pg688"), "🟣")
+check("nick unchanged before migration", nick.web_emoji_map(merge_team_emojis(old_tl, cc)), nick.web_emoji_map(cc))
+
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
