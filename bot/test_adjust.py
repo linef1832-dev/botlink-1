@@ -609,5 +609,71 @@ async def scenario_catchup():
 
 asyncio.run(scenario())
 asyncio.run(scenario_catchup())
+
+
+async def scenario_recheck():
+    # Telegram ไม่ส่งแจ้ง "ข้อความถูกลบ" มา → ไล่เช็คเองแล้วเจอ
+    db = DB(); tg = HistTG()
+    ar = make(db, [Member("1", ROOM1)])
+    ar.get_tg_client = lambda: tg
+    ar.groups = {"1234567890": {"web": "MK8", "name": "MK8-88OK", "raw": "-1001234567890"}}
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "Jun88-ปรับยอด", "raw": "-1008880000001"},
+                "8880000003": {"web": "MK8", "name": "MK8-ประสานงาน", "raw": "-1008880000003"}}
+    S, DJ, DM = -1001234567890, -1008880000001, -1008880000003
+    now = datetime.now(timezone.utc)
+    src = Msg(1, "BD202612191422225iMML", date=now); wrong = Msg(98789, "BD202612191422225iMML", sender="WUKONG", date=now)
+    right = Msg(712, "BD202612191422225iMML", sender="WUKONG", date=now)
+    tg.hist = {S: [src], DJ: [wrong], DM: [right]}
+    await ar.on_new_message(src, S); await ar.on_new_message(wrong, DJ); await ar.on_new_message(right, DM)
+    ref = lambda: db.tables["adjust_refs"][0]
+    check("wrong then right → done + history", (ref()["status"], ref()["wrong_web"], ref()["wrong_deleted_at"]), ("done", "Jun88", None))
+    tg.hist[DJ] = []                                   # ลบข้อความที่ส่งผิด (ไม่มีแจ้งมา)
+    e, d = await ar.recheck_changes()
+    check("recheck finds deleted wrong copy", (d, ref()["status"], ref()["wrong_web"], bool(ref()["wrong_deleted_at"])), (1, "done", "Jun88", True))
+    e, d = await ar.recheck_changes()
+    check("recheck again: nothing new", d, 0)
+    tg.hist[DM] = []                                   # ลบข้อความที่ส่งถูก → กลับเป็นรอตรวจ (ประวัติส่งผิดยังอยู่)
+    await ar.recheck_changes()
+    check("right copy deleted → pending, history kept", (ref()["status"], ref()["wrong_web"], bool(ref()["wrong_deleted_at"])), ("pending", "Jun88", True))
+    src.text = "BD202612191422225iMMX"; src.message = src.text   # แก้ข้อความต้นทาง (ไม่มีแจ้งมา)
+    e, d = await ar.recheck_changes()
+    check("recheck finds edited source", e, 1)
+    # กลุ่มหนึ่งเช็คไม่ได้ (บอทถูกเอาออก) → กลุ่มอื่นยังเช็คต่อ
+    src2 = Msg(2, "BD30000000000000", date=now); tg.hist[S].append(src2)
+    await ar.on_new_message(src2, S)
+    tg.fail_get = {DJ}
+    orig_get = HistTG.get_messages
+    async def get_or_fail(self_, ent, ids=None):
+        if ent in getattr(self_, "fail_get", ()):
+            raise RuntimeError("CHANNEL_PRIVATE")
+        return await orig_get(self_, ent, ids=ids)
+    tg.get_messages = types.MethodType(get_or_fail, tg)
+    db.tables["adjust_dest_seen"].append({"id": 999, "ref": "X", "web": "Jun88", "chat_id": "8880000001", "message_id": 5, "deleted": False, "seen_at": now.isoformat()})
+    tg.hist[S] = [src]                                 # ลบ src2 (ไม่มีแจ้งมา)
+    e, d = await ar.recheck_changes()
+    check("one group fails, others still checked", (d >= 1, db.tables["adjust_refs"][-1]["deleted"]), (True, True))
+    # Telegram ขอให้ช้าลง → หยุดรอบนี้ ไม่พัง
+    class FloodWaitError(Exception):
+        seconds = 30
+    async def flood(*a, **k):
+        raise FloodWaitError()
+    tg.get_messages = flood
+    check("flood wait → stop round quietly", await ar.recheck_changes(), (0, 0))
+    # ตั้งค่าความถี่จากฐานข้อมูล
+    check("parse_recheck_min", [A.parse_recheck_min(x) for x in (None, "", "abc", "0", 0, "-5", "1", "5", '"7"', 99999)],
+          [10, 10, 10, 0, 0, 0, 2, 5, 7, 1440])
+    db.tables["adjust_groups"] = []
+    db.tables["settings"] = [{"key": "adjust_prefixes", "value": '["BD"]'}]
+    await ar.load_config()
+    check("default every 10 min", (ar.recheck_min, ar.prefixes), (10, ["BD"]))
+    db.tables["settings"].append({"key": "adjust_recheck_min", "value": "0"})
+    await ar.load_config()
+    check("0 = off", (ar.recheck_min, ar.prefixes), (0, ["BD"]))
+    db.tables["settings"][-1]["value"] = "5"
+    await ar.load_config()
+    check("set 5 min", ar.recheck_min, 5)
+
+
+asyncio.run(scenario_recheck())
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
