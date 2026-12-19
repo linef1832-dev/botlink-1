@@ -609,5 +609,37 @@ async def scenario_catchup():
 
 asyncio.run(scenario())
 asyncio.run(scenario_catchup())
+
+
+async def scenario_recheck():
+    # Telegram ไม่ส่งแจ้ง "ข้อความถูกลบ" มา → ไล่เช็คเองแล้วเจอ
+    db = DB(); tg = HistTG()
+    ar = make(db, [Member("1", ROOM1)])
+    ar.get_tg_client = lambda: tg
+    ar.groups = {"1234567890": {"web": "MK8", "name": "MK8-88OK", "raw": "-1001234567890"}}
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "Jun88-ปรับยอด", "raw": "-1008880000001"},
+                "8880000003": {"web": "MK8", "name": "MK8-ประสานงาน", "raw": "-1008880000003"}}
+    S, DJ, DM = -1001234567890, -1008880000001, -1008880000003
+    now = datetime.now(timezone.utc)
+    src = Msg(1, "BD202612191422225iMML", date=now); wrong = Msg(98789, "BD202612191422225iMML", sender="WUKONG", date=now)
+    right = Msg(712, "BD202612191422225iMML", sender="WUKONG", date=now)
+    tg.hist = {S: [src], DJ: [wrong], DM: [right]}
+    await ar.on_new_message(src, S); await ar.on_new_message(wrong, DJ); await ar.on_new_message(right, DM)
+    ref = lambda: db.tables["adjust_refs"][0]
+    check("wrong then right → done + history", (ref()["status"], ref()["wrong_web"], ref()["wrong_deleted_at"]), ("done", "Jun88", None))
+    tg.hist[DJ] = []                                   # ลบข้อความที่ส่งผิด (ไม่มีแจ้งมา)
+    e, d = await ar.recheck_changes()
+    check("recheck finds deleted wrong copy", (d, ref()["status"], ref()["wrong_web"], bool(ref()["wrong_deleted_at"])), (1, "done", "Jun88", True))
+    e, d = await ar.recheck_changes()
+    check("recheck again: nothing new", d, 0)
+    tg.hist[DM] = []                                   # ลบข้อความที่ส่งถูก → กลับเป็นรอตรวจ (ประวัติส่งผิดยังอยู่)
+    await ar.recheck_changes()
+    check("right copy deleted → pending, history kept", (ref()["status"], ref()["wrong_web"], bool(ref()["wrong_deleted_at"])), ("pending", "Jun88", True))
+    src.text = "BD202612191422225iMMX"; src.message = src.text   # แก้ข้อความต้นทาง (ไม่มีแจ้งมา)
+    e, d = await ar.recheck_changes()
+    check("recheck finds edited source", e, 1)
+
+
+asyncio.run(scenario_recheck())
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)

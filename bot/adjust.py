@@ -50,6 +50,7 @@ IMAGE_KEEP_DAYS = 7
 CLEAN_EVERY = 3600                # วินาที
 BACKFILL_HOURS = 3                # เปิดบอทใหม่ → ไล่เก็บข้อความย้อนหลังกี่ชั่วโมง
 RECHECK_HOURS = 24                # เปิดบอทใหม่ → ตรวจว่าข้อความที่เก็บไว้ถูกแก้/ลบระหว่างบอทปิดไหม
+RECHECK_EVERY = 180               # ไล่เช็คข้อความถูกแก้/ลบทุกกี่วินาที (Telegram ไม่ส่งแจ้งลบ/แก้ของกลุ่มใหญ่มาให้เสมอ)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 TH_TZ = timezone(timedelta(hours=7))
 
@@ -225,6 +226,7 @@ class AdjustRefs:
         self._msg_locks: dict[tuple[str, int], asyncio.Lock] = {}
         self._backfilled_for = None
         self._catchup_task = None
+        self._recheck_task = None
 
     # ---------------- ตัวช่วย ----------------
     async def _db(self, fn):
@@ -637,6 +639,24 @@ class AdjustRefs:
             except Exception as e:
                 logger.warning(f"[ADJUST] เก็บตกกลุ่ม {g.get('name') or chat_id} ไม่ได้: {e}")
         # ข้อความเก่าที่ถูกแก้/ลบตอนบอทปิด
+        edited, deleted = await self.recheck_changes(client)
+        if added or edited or deleted:
+            logger.info(f"[ADJUST] เก็บตก: เลขใหม่ {added} · ถูกแก้ {edited} · ถูกลบ {deleted}")
+
+    async def _safe_recheck(self) -> None:
+        try:
+            e, d = await self.recheck_changes()
+            if e or d:
+                logger.info(f"[ADJUST] ตรวจรอบ: ถูกแก้ {e} · ถูกลบ {d}")
+        except Exception as e:
+            logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบไม่ได้: {e}")
+
+    async def recheck_changes(self, client=None) -> tuple[int, int]:
+        """ไล่เช็คข้อความเลข (ต้นทาง + ปลายทาง) ของ RECHECK_HOURS ล่าสุดว่าถูกแก้/ลบไหม
+        Telegram ไม่ค่อยส่งแจ้ง "ข้อความถูกลบ/แก้" ของกลุ่มใหญ่มาให้ → ต้องไล่เช็คเอง (ตอนเปิดบอท + ทุก RECHECK_EVERY วิ)"""
+        client = client or self.get_tg_client()
+        if client is None or not self.db:
+            return 0, 0
         edited = deleted = 0
         try:
             cutoff = (datetime.now(timezone.utc) - timedelta(hours=RECHECK_HOURS)).isoformat()
@@ -685,8 +705,7 @@ class AdjustRefs:
                         deleted += len(gone)
         except Exception as e:
             logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบย้อนหลังไม่ได้: {e}")
-        if added or edited or deleted:
-            logger.info(f"[ADJUST] เก็บตก: เลขใหม่ {added} · ถูกแก้ {edited} · ถูกลบ {deleted}")
+        return edited, deleted
 
     # ---------------- ย้อนเก็บครั้งเดียว (สั่งผ่าน settings) ----------------
     async def check_catchup_request(self) -> None:
@@ -968,6 +987,7 @@ class AdjustRefs:
             await self.bot.wait_until_ready()
         logger.info("[ADJUST] เริ่มทำงาน")
         last_cfg = last_clean = last_remind = 0.0
+        last_recheck = asyncio.get_running_loop().time()   # รอบแรกทำตอนเปิดบอทอยู่แล้ว (backfill)
         loop = asyncio.get_running_loop()
         while True:
             try:
@@ -976,6 +996,10 @@ class AdjustRefs:
                     last_cfg = t
                     await self.load_config()
                     await self.check_catchup_request()    # มีคำสั่งย้อนเก็บครั้งเดียวไหม
+                if (t - last_recheck >= RECHECK_EVERY and self.config_loaded and self._backfilled_for is not None
+                        and (self._recheck_task is None or self._recheck_task.done())):
+                    last_recheck = t                   # ทำเบื้องหลัง ไม่ให้การส่งงานรอ
+                    self._recheck_task = asyncio.create_task(self._safe_recheck())
                 if self.config_loaded and self.get_tg_client() is not None and self._backfilled_for is not self.get_tg_client():
                     await self.backfill()
                 if self.config_loaded:
