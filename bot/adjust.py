@@ -50,7 +50,8 @@ IMAGE_KEEP_DAYS = 7
 CLEAN_EVERY = 3600                # วินาที
 BACKFILL_HOURS = 3                # เปิดบอทใหม่ → ไล่เก็บข้อความย้อนหลังกี่ชั่วโมง
 RECHECK_HOURS = 24                # เปิดบอทใหม่ → ตรวจว่าข้อความที่เก็บไว้ถูกแก้/ลบระหว่างบอทปิดไหม
-RECHECK_EVERY = 180               # ไล่เช็คข้อความถูกแก้/ลบทุกกี่วินาที (Telegram ไม่ส่งแจ้งลบ/แก้ของกลุ่มใหญ่มาให้เสมอ)
+RECHECK_KEY = "adjust_recheck_min"   # ไล่เช็คข้อความถูกแก้/ลบทุกกี่นาที (Telegram ไม่ส่งแจ้งลบ/แก้ของกลุ่มใหญ่มาให้เสมอ) · 0 = ปิด
+RECHECK_DEFAULT_MIN = 10
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 TH_TZ = timezone(timedelta(hours=7))
 
@@ -158,6 +159,15 @@ def shift_end_near(shift: dict, now: datetime, before_min: int = 10) -> datetime
     return None
 
 
+def parse_recheck_min(v) -> int:
+    """settings.adjust_recheck_min → นาที (ไม่ใส่/อ่านไม่ออก = ค่าเริ่มต้น · 0 = ปิด · ต่ำสุด 2 นาที สูงสุด 1 วัน)"""
+    try:
+        n = int(float(str(v).strip().strip('"')))
+    except (TypeError, ValueError):
+        return RECHECK_DEFAULT_MIN
+    return 0 if n <= 0 else max(2, min(n, 1440))
+
+
 def wrong_patch(seen: dict) -> dict:
     """ข้อมูลส่งผิดกลุ่ม: ไปกลุ่มไหน (ของเว็บไหน) · ใครส่ง · เมื่อไหร่ · ลิงก์"""
     return {"wrong_web": seen.get("web"), "wrong_by": seen.get("sender_name"), "wrong_link": seen.get("msg_link"),
@@ -227,6 +237,7 @@ class AdjustRefs:
         self._backfilled_for = None
         self._catchup_task = None
         self._recheck_task = None
+        self.recheck_min = RECHECK_DEFAULT_MIN
 
     # ---------------- ตัวช่วย ----------------
     async def _db(self, fn):
@@ -260,7 +271,7 @@ class AdjustRefs:
             return
         try:
             g = await self._db(lambda: self.db.from_(GROUPS_TABLE).select("web, chat_id, name, active, kind").execute())
-            p = await self._db(lambda: self.db.from_("settings").select("value").eq("key", PREFIX_KEY).execute())
+            p = await self._db(lambda: self.db.from_("settings").select("key, value").in_("key", [PREFIX_KEY, RECHECK_KEY]).execute())
         except Exception as e:
             if not self.config_loaded:
                 logger.warning(f"[ADJUST] โหลดตั้งค่าไม่ได้ (ยังไม่ได้สร้างตาราง?): {e}")
@@ -275,8 +286,10 @@ class AdjustRefs:
             if cid and web:
                 info = {"web": web, "name": r.get("name") or "", "raw": str(r.get("chat_id") or "").strip()}
                 (dests if r.get("kind") == "dest" else groups)[cid] = info
-        raw = ((p.data or [{}])[0] or {}).get("value") if p.data else None
+        conf = {r.get("key"): r.get("value") for r in p.data or []}
+        raw = conf.get(PREFIX_KEY)
         prefixes = parse_prefixes(raw) if raw is not None else list(DEFAULT_PREFIXES)
+        self.recheck_min = parse_recheck_min(conf.get(RECHECK_KEY))
         if groups != self.groups or dests != self.dests or prefixes != self.prefixes or not self.config_loaded:
             logger.info(f"[ADJUST] ฟังกลุ่มต้นทาง {len(groups)} · ปลายทาง {len(dests)} · ตัวขึ้นต้น {', '.join(prefixes) or '-'}")
         self.groups, self.dests, self.prefixes = groups, dests, prefixes
@@ -645,15 +658,16 @@ class AdjustRefs:
 
     async def _safe_recheck(self) -> None:
         try:
+            t0 = asyncio.get_running_loop().time()
             e, d = await self.recheck_changes()
-            if e or d:
-                logger.info(f"[ADJUST] ตรวจรอบ: ถูกแก้ {e} · ถูกลบ {d}")
+            took = asyncio.get_running_loop().time() - t0
+            logger.info(f"[ADJUST] ตรวจข้อความถูกแก้/ลบ: {took:.1f} วิ · ถูกแก้ {e} · ถูกลบ {d}")
         except Exception as e:
             logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบไม่ได้: {e}")
 
     async def recheck_changes(self, client=None) -> tuple[int, int]:
         """ไล่เช็คข้อความเลข (ต้นทาง + ปลายทาง) ของ RECHECK_HOURS ล่าสุดว่าถูกแก้/ลบไหม
-        Telegram ไม่ค่อยส่งแจ้ง "ข้อความถูกลบ/แก้" ของกลุ่มใหญ่มาให้ → ต้องไล่เช็คเอง (ตอนเปิดบอท + ทุก RECHECK_EVERY วิ)"""
+        Telegram ไม่ค่อยส่งแจ้ง "ข้อความถูกลบ/แก้" ของกลุ่มใหญ่มาให้ → ต้องไล่เช็คเอง (ตอนเปิดบอท + ทุก settings.adjust_recheck_min นาที)"""
         client = client or self.get_tg_client()
         if client is None or not self.db:
             return 0, 0
@@ -671,19 +685,24 @@ class AdjustRefs:
                     continue
                 ent = peer_id(g.get("raw"), chat_id)
                 ids = list(msgs)
-                for i in range(0, len(ids), 100):
-                    part = ids[i:i + 100]
-                    got = await client.get_messages(ent, ids=part)
-                    gone = []
-                    for mid, m in zip(part, got):
-                        if m is None:
-                            gone.append(mid)
-                        elif self._msg_text(m)[:4000] != msgs[mid]:
-                            await self.on_edited_message(m, ent)
-                            edited += 1
-                    if gone:
-                        await self.on_deleted(ent, gone)
-                        deleted += len(gone)
+                try:
+                    for i in range(0, len(ids), 100):
+                        part = ids[i:i + 100]
+                        got = await client.get_messages(ent, ids=part)
+                        gone = []
+                        for mid, m in zip(part, got):
+                            if m is None:
+                                gone.append(mid)
+                            elif self._msg_text(m)[:4000] != msgs[mid]:
+                                await self.on_edited_message(m, ent)
+                                edited += 1
+                        if gone:
+                            await self.on_deleted(ent, gone)
+                            deleted += len(gone)
+                except Exception as e:                 # กลุ่มนี้เช็คไม่ได้ (บอทไม่อยู่ในกลุ่ม ฯลฯ) → ข้าม ไปกลุ่มอื่นต่อ
+                    if type(e).__name__ == "FloodWaitError":
+                        raise
+                    logger.warning(f"[ADJUST] ตรวจกลุ่ม {g.get('name') or chat_id} ไม่ได้: {e}")
             # ข้อความในกลุ่มปลายทางที่ถูกลบตอนบอทปิด
             res = await self._db(lambda: self.db.from_(DEST_TABLE).select("chat_id, message_id")
                                  .eq("deleted", False).gte("seen_at", cutoff).execute())
@@ -696,15 +715,23 @@ class AdjustRefs:
                     continue
                 ent = peer_id(g.get("raw"), chat_id)
                 ids = sorted(mids)
-                for i in range(0, len(ids), 100):
-                    part = ids[i:i + 100]
-                    got = await client.get_messages(ent, ids=part)
-                    gone = [mid for mid, m in zip(part, got) if m is None]
-                    if gone:
-                        await self.on_dest_deleted(chat_id, gone)
-                        deleted += len(gone)
+                try:
+                    for i in range(0, len(ids), 100):
+                        part = ids[i:i + 100]
+                        got = await client.get_messages(ent, ids=part)
+                        gone = [mid for mid, m in zip(part, got) if m is None]
+                        if gone:
+                            await self.on_dest_deleted(chat_id, gone)
+                            deleted += len(gone)
+                except Exception as e:                 # กลุ่มนี้เช็คไม่ได้ → ข้าม ไปกลุ่มอื่นต่อ
+                    if type(e).__name__ == "FloodWaitError":
+                        raise
+                    logger.warning(f"[ADJUST] ตรวจกลุ่ม {g.get('name') or chat_id} ไม่ได้: {e}")
         except Exception as e:
-            logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบย้อนหลังไม่ได้: {e}")
+            if type(e).__name__ == "FloodWaitError":   # Telegram ขอให้ช้าลง → หยุดรอบนี้ทันที รอบหน้าค่อยลองใหม่
+                logger.warning(f"[ADJUST] Telegram ขอให้รอ {getattr(e, 'seconds', '?')} วิ → หยุดตรวจรอบนี้")
+            else:
+                logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบย้อนหลังไม่ได้: {e}")
         return edited, deleted
 
     # ---------------- ย้อนเก็บครั้งเดียว (สั่งผ่าน settings) ----------------
@@ -996,7 +1023,7 @@ class AdjustRefs:
                     last_cfg = t
                     await self.load_config()
                     await self.check_catchup_request()    # มีคำสั่งย้อนเก็บครั้งเดียวไหม
-                if (t - last_recheck >= RECHECK_EVERY and self.config_loaded and self._backfilled_for is not None
+                if (self.recheck_min > 0 and t - last_recheck >= self.recheck_min * 60 and self.config_loaded and self._backfilled_for is not None
                         and (self._recheck_task is None or self._recheck_task.done())):
                     last_recheck = t                   # ทำเบื้องหลัง ไม่ให้การส่งงานรอ
                     self._recheck_task = asyncio.create_task(self._safe_recheck())
