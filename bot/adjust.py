@@ -157,7 +157,11 @@ def shift_end_near(shift: dict, now: datetime, before_min: int = 10) -> datetime
     return None
 
 
-NO_WRONG = {"wrong_web": None, "wrong_by": None, "wrong_link": None, "wrong_at": None}
+def wrong_patch(seen: dict) -> dict:
+    """ข้อมูลส่งผิดกลุ่ม: ไปกลุ่มไหน (ของเว็บไหน) · ใครส่ง · เมื่อไหร่ · ลิงก์"""
+    return {"wrong_web": seen.get("web"), "wrong_by": seen.get("sender_name"), "wrong_link": seen.get("msg_link"),
+            "wrong_at": seen.get("seen_at") or datetime.now(timezone.utc).isoformat(),
+            "wrong_chat_id": seen.get("chat_id"), "wrong_message_id": seen.get("message_id"), "wrong_deleted_at": None}
 
 
 def same_web(a, b) -> bool:
@@ -492,7 +496,11 @@ class AdjustRefs:
         webs = await self._ref_webs(list(by_ref))
         for ref, ds in by_ref.items():
             ok = [d for d in ds if same_web(d.get("web"), webs.get(ref))]
-            await self._mark_done(ref, (ok or ds)[0])  # มีส่งถูกกลุ่ม → ดำเนินการแล้ว · มีแต่ผิดกลุ่ม → จดว่าส่งผิดกลุ่ม
+            bad = [d for d in ds if not same_web(d.get("web"), webs.get(ref))]
+            if bad:                                    # จดประวัติส่งผิดกลุ่ม (ล่าสุด) ก่อน
+                await self._mark_done(ref, bad[-1])
+            if ok:                                     # มีส่งถูกกลุ่ม → ดำเนินการแล้ว
+                await self._mark_done(ref, ok[0])
 
     async def _ref_webs(self, refs: list[str]) -> dict[str, str]:
         try:
@@ -517,7 +525,7 @@ class AdjustRefs:
         patch = {"status": "done", "done_at": seen.get("seen_at") or datetime.now(timezone.utc).isoformat(),
                  "done_by": seen.get("sender_name"), "done_link": seen.get("msg_link"),
                  "done_chat_id": seen.get("chat_id"), "done_message_id": seen.get("message_id"),
-                 "done_web": seen.get("web"), "assign_note": None, **NO_WRONG}
+                 "done_web": seen.get("web"), "assign_note": None}   # ประวัติส่งผิดกลุ่ม (wrong_*) เก็บไว้ ไม่ลบ
         if not await self._patch(row["id"], patch):
             return 0
         self._wait_tried.pop(row["id"], None)
@@ -528,10 +536,10 @@ class AdjustRefs:
 
     async def _mark_wrong(self, row: dict, seen: dict) -> None:
         """จดว่าเลขนี้ถูก Forward ไปกลุ่มปลายทางของเว็บอื่น (สถานะเดิมไม่เปลี่ยน — ยังต้องส่งให้ถูกกลุ่ม)"""
-        if row.get("wrong_link") and row.get("wrong_link") == seen.get("msg_link"):
+        if (str(row.get("wrong_chat_id") or "") == str(seen.get("chat_id") or "")
+                and int(row.get("wrong_message_id") or 0) == int(seen.get("message_id") or 0)):
             return
-        patch = {"wrong_web": seen.get("web"), "wrong_by": seen.get("sender_name"), "wrong_link": seen.get("msg_link"),
-                 "wrong_at": seen.get("seen_at") or datetime.now(timezone.utc).isoformat()}
+        patch = wrong_patch(seen)
         if await self._patch(row["id"], patch):
             logger.info(f"[ADJUST] ⚠️ {row['ref']} ส่งผิดกลุ่ม: เลขของ {row.get('web')} แต่ Forward ไปกลุ่มของ {seen.get('web')} — ยังไม่นับว่าดำเนินการ")
 
@@ -574,13 +582,14 @@ class AdjustRefs:
             if not row:
                 continue
             left = rest.data or []
-            if row.get("wrong_link") and any(d.get("msg_link") == row["wrong_link"] for d in seen):
+            if row.get("wrong_chat_id") and not row.get("wrong_deleted_at") and any(
+                    str(d["chat_id"]) == str(row["wrong_chat_id"]) and int(d["message_id"]) == int(row.get("wrong_message_id") or 0) for d in seen):
                 bad = [d for d in left if not same_web(d.get("web"), row.get("web"))]
                 if bad:                                # ยังมีอีกข้อความที่ส่งผิดกลุ่ม → ชี้ไปอันนั้น
-                    await self._patch(row["id"], {"wrong_web": bad[0].get("web"), "wrong_by": bad[0].get("sender_name"),
-                                                  "wrong_link": bad[0].get("msg_link"), "wrong_at": bad[0].get("seen_at")})
-                else:                                  # ลบข้อความที่ส่งผิดกลุ่มแล้ว → เอาคำเตือนออก
-                    await self._patch(row["id"], NO_WRONG)
+                    await self._patch(row["id"], wrong_patch(bad[0]))
+                else:                                  # ข้อความที่ส่งผิดถูกลบ → เก็บประวัติไว้ + จดเวลาที่ลบ
+                    await self._patch(row["id"], {"wrong_deleted_at": datetime.now(timezone.utc).isoformat()})
+                    logger.info(f"[ADJUST] 🗑️ {ref}: ข้อความที่ส่งผิดไปกลุ่มของ {row.get('wrong_web')} ถูกลบ")
                 continue
             if row.get("status") != "done":
                 continue
