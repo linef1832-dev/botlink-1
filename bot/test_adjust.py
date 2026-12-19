@@ -440,11 +440,60 @@ async def scenario():
     ON_BREAK.clear(); ar._wait_tried.clear()
     await ar.process_assignments()
     check("waiting → done, not assigned after", (refs()["BD73000000000000"]["status"], refs()["BD73000000000000"].get("assigned_to")), ("done", None))
-    # ส่งผิดเว็บ
+    # ส่งผิดกลุ่ม (ปลายทางของเว็บอื่น) → ไม่นับว่าดำเนินการ · จดไว้ว่าส่งผิดกลุ่ม
     await ar.on_new_message(Msg(74, "BD74000000000000"), -1001234567890)
-    await ar.on_new_message(Msg(504, "BD74000000000000"), D3)
+    await ar.on_new_message(Msg(504, "BD74000000000000", sender="FWD-WRONG"), D3)
     r = refs()["BD74000000000000"]
-    check("wrong web flagged", (r["status"], r["web"], r["done_web"]), ("done", "Jun88", "MK8"))
+    check("wrong group: not done, recorded", (r["status"], r.get("done_web"), r["wrong_web"], r["wrong_by"], r["wrong_link"]),
+          ("pending", None, "MK8", "FWD-WRONG", "https://t.me/c/8880000003/504"))
+    seen_w = {m.id for m in ROOM1.sent + ROOM2.sent}
+    ar._reminded.clear()
+    await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
+    check("wrong group still reminded", any("BD74000000000000" in m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_w), True)
+    # ส่งใหม่ให้ถูกกลุ่ม → ดำเนินการแล้ว + เอาคำเตือนออก
+    await ar.on_new_message(Msg(508, "BD74000000000000", sender="FWD-RIGHT"), D2)
+    r = refs()["BD74000000000000"]
+    check("then right group → done, wrong history kept", (r["status"], r["done_by"], r["done_web"], r["wrong_web"], r["wrong_by"], r["wrong_chat_id"]), ("done", "FWD-RIGHT", "Jun88", "MK8", "FWD-WRONG", "8880000003"))
+    # ส่งผิดกลุ่มหลังดำเนินการแล้ว → ไม่กระทบ
+    await ar.on_new_message(Msg(509, "BD74000000000000"), D3)
+    check("wrong after done ignored", (refs()["BD74000000000000"]["status"], refs()["BD74000000000000"]["wrong_link"]), ("done", "https://t.me/c/8880000003/504"))
+    # มอบหมายแล้ว + ส่งผิดกลุ่ม → ยังมอบหมายอยู่ ไม่ติด ✅
+    await ar.on_new_message(Msg(76, "BD76000000000000"), -1001234567890)
+    db.from_("adjust_refs").update({"status": "assign", "assign_to": None}).eq("ref", "BD76000000000000").execute()
+    await ar.process_assignments()
+    r = refs()["BD76000000000000"]
+    room = ROOM1 if r["assigned_to"] == "1" else ROOM2
+    amsg = room._msgs[int(r["assigned_message_id"])]
+    await ar.on_new_message(Msg(510, "BD76000000000000"), D3)
+    check("assigned + wrong group → still assigned, no ✅", (refs()["BD76000000000000"]["status"], getattr(amsg, "reactions", []), refs()["BD76000000000000"]["wrong_web"]), ("assigned", [], "MK8"))
+    # ลบข้อความที่ส่งผิดกลุ่ม → เอาคำเตือนออก
+    await ar.on_deleted(D3, [510])
+    r = refs()["BD76000000000000"]
+    check("wrong message deleted → history kept + deleted time", (r["status"], r["wrong_web"], bool(r["wrong_deleted_at"])), ("assigned", "MK8", True))
+    await ar.on_deleted(D3, [510])
+    check("delete again no change", bool(refs()["BD76000000000000"]["wrong_deleted_at"]), True)
+    await ar.on_new_message(Msg(516, "BD76000000000000", sender="AGAIN"), D3)
+    r = refs()["BD76000000000000"]
+    check("wrong again after delete → new record, not deleted", (r["wrong_by"], r["wrong_deleted_at"]), ("AGAIN", None))
+    # ส่งผิด 2 ครั้ง ลบอันล่าสุด → ชี้ไปอันที่ยังอยู่
+    await ar.on_new_message(Msg(517, "BD76000000000000", sender="AGAIN2"), D3)
+    await ar.on_deleted(D3, [517])
+    r = refs()["BD76000000000000"]
+    check("two wrong, delete latest → points to remaining", (r["wrong_message_id"], r["wrong_deleted_at"]), (516, None))
+    # Forward ก่อนบอทเห็นต้นทาง: มีทั้งผิดและถูก → ดำเนินการแล้ว · มีแต่ผิด → ส่งผิดกลุ่ม
+    await ar.on_new_message(Msg(511, "BD77000000000000"), D3)
+    await ar.on_new_message(Msg(512, "BD77000000000000", sender="OK"), D1)
+    await ar.on_new_message(Msg(77, "BD77000000000000"), -1001234567890)
+    check("early wrong+right → done + wrong history", (refs()["BD77000000000000"]["status"], refs()["BD77000000000000"]["done_by"], refs()["BD77000000000000"]["wrong_web"]), ("done", "OK", "MK8"))
+    await ar.on_new_message(Msg(513, "BD78000000000000"), D3)
+    await ar.on_new_message(Msg(78, "BD78000000000000"), -1001234567890)
+    check("early wrong only → pending + wrong", (refs()["BD78000000000000"]["status"], refs()["BD78000000000000"]["wrong_web"]), ("pending", "MK8"))
+    # ข้อความที่ถูกกลุ่มถูกลบ แต่ยังมีอันผิดกลุ่มเหลือ → กลับเป็นรอตรวจ (ไม่ชี้ไปอันผิด)
+    await ar.on_new_message(Msg(79, "BD79000000000000"), -1001234567890)
+    await ar.on_new_message(Msg(514, "BD79000000000000"), D1)
+    await ar.on_new_message(Msg(515, "BD79000000000000"), D3)
+    await ar.on_deleted(D1, [514])
+    check("right deleted, only wrong left → pending", refs()["BD79000000000000"]["status"], "pending")
     # แก้ข้อความในปลายทางแล้วมีเลข
     await ar.on_new_message(Msg(75, "BD75000000000000"), -1001234567890)
     await ar.on_new_message(Msg(505, "ลืมใส่เลข"), D1)
