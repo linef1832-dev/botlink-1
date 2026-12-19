@@ -494,6 +494,68 @@ async def scenario():
     await ar.on_new_message(Msg(515, "BD79000000000000"), D3)
     await ar.on_deleted(D1, [514])
     check("right deleted, only wrong left → pending", refs()["BD79000000000000"]["status"], "pending")
+    # ================= แก้เลขในกลุ่มต้นทางหลังดำเนินการแล้ว =================
+    SRC = -1001234567890
+    async def src_edit(mid, text):
+        await ar.on_edited_message(Msg(mid, text), SRC)
+    # A) แก้เป็นเลขที่ยังไม่เคย Forward → กลับเป็นรอตรวจ เก็บข้อมูล Forward เดิมไว้
+    await ar.on_new_message(Msg(80, "BD80000000000111"), SRC)
+    await ar.on_new_message(Msg(520, "BD80000000000111", sender="KAI"), D1)
+    check("A0 forwarded → done", refs()["BD80000000000111"]["status"], "done")
+    await src_edit(80, "BD80000000000222")
+    r = refs().get("BD80000000000222")
+    check("A edit after done, new not forwarded → pending + old forward kept",
+          (r and r["status"], r and r["edited_from"], r and r["edited_after"], r and r["done_by"], "BD80000000000111" in refs()),
+          ("pending", "BD80000000000111", "done", "KAI", False))
+    check("A one row only", len([x for x in db.tables["adjust_refs"] if x["message_id"] == 80]), 1)
+    seen_a = {m.id for m in ROOM1.sent + ROOM2.sent}
+    ar._reminded.clear()
+    await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
+    check("A back in reminder", any("BD80000000000222" in m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_a), True)
+    # B) Forward เลขใหม่ → ดำเนินการแล้ว
+    await ar.on_new_message(Msg(521, "BD80000000000222", sender="BEE"), D1)
+    r = refs()["BD80000000000222"]
+    check("B forward new → done", (r["status"], r["done_by"]), ("done", "BEE"))
+    # C) แก้เป็นเลขที่เคย Forward ไว้แล้ว → ดำเนินการแล้วทันที
+    await ar.on_new_message(Msg(522, "BD80000000000333", sender="ZED"), D1)       # Forward ไว้ก่อน
+    await ar.on_new_message(Msg(81, "BD80000000000444"), SRC)
+    await ar.on_new_message(Msg(523, "BD80000000000444"), D1)
+    await src_edit(81, "BD80000000000333")
+    r = refs()["BD80000000000333"]
+    check("C edit to already-forwarded → done", (r["status"], r["done_by"], r["edited_from"]), ("done", "ZED", "BD80000000000444"))
+    # D) แก้เป็นเลขใหม่ แล้วแก้กลับเป็นเลขเดิม → ดำเนินการแล้วเหมือนเดิม
+    await ar.on_new_message(Msg(82, "BD80000000000555"), SRC)
+    await ar.on_new_message(Msg(524, "BD80000000000555", sender="KAI"), D1)
+    await src_edit(82, "BD80000000000666")
+    check("D1 edited away → pending", refs()["BD80000000000666"]["status"], "pending")
+    await src_edit(82, "BD80000000000555")
+    r = refs()["BD80000000000555"]
+    check("D2 edited back → done, edit flag cleared", (r["status"], r["edited"], r["edited_from"]), ("done", False, None))
+    # E) ยังรอตรวจ แก้เป็นเลขที่เคย Forward แล้ว → ดำเนินการแล้ว
+    await ar.on_new_message(Msg(525, "BD80000000000777", sender="EARLY"), D1)
+    await ar.on_new_message(Msg(83, "BD80000000000888"), SRC)
+    await src_edit(83, "BD80000000000777")
+    check("E pending → edit to forwarded → done", (refs()["BD80000000000777"]["status"], refs()["BD80000000000777"]["done_by"]), ("done", "EARLY"))
+    # F) ดำเนินการแล้ว แก้เป็นเลขที่เคยส่งผิดกลุ่ม → รอตรวจ + ส่งผิดกลุ่ม
+    await ar.on_new_message(Msg(526, "BD80000000000999", sender="WRONG"), D3)
+    await ar.on_new_message(Msg(84, "BD80000000001000"), SRC)
+    await ar.on_new_message(Msg(527, "BD80000000001000"), D1)
+    await src_edit(84, "BD80000000000999")
+    r = refs()["BD80000000000999"]
+    check("F edit to wrong-forwarded → pending + wrong", (r["status"], r["wrong_web"], r["wrong_by"]), ("pending", "MK8", "WRONG"))
+    # G) ดำเนินการแล้ว แก้แค่ข้อความรอบๆ (เลขเดิม) → ยังดำเนินการแล้ว
+    await ar.on_new_message(Msg(85, "BD80000000001111"), SRC)
+    await ar.on_new_message(Msg(528, "BD80000000001111"), D1)
+    await src_edit(85, "ยอด 500 BD80000000001111 ครับ")
+    r = refs()["BD80000000001111"]
+    check("G text-only edit keeps done", (r["status"], r["edited"]), ("done", False))
+    # H) มอบหมายแล้ว (ยังไม่ดำเนินการ) แก้เลข → ยังมอบหมายอยู่ (เหมือนเดิม)
+    await ar.on_new_message(Msg(86, "BD80000000001222"), SRC)
+    db.from_("adjust_refs").update({"status": "assign", "assign_to": None}).eq("ref", "BD80000000001222").execute()
+    ON_BREAK.clear(); ar._wait_tried.clear()
+    await ar.process_assignments()
+    await src_edit(86, "BD80000000001333")
+    check("H assigned edit keeps assigned", (refs()["BD80000000001333"]["status"], refs()["BD80000000001333"]["edited_after"]), ("assigned", "assigned"))
     # แก้ข้อความในปลายทางแล้วมีเลข
     await ar.on_new_message(Msg(75, "BD75000000000000"), -1001234567890)
     await ar.on_new_message(Msg(505, "ลืมใส่เลข"), D1)
