@@ -389,7 +389,6 @@ class AdjustRefs:
             if not todo:
                 return 0
             sender_name, sender_id = await self._sender(msg)
-            path, url = await self._upload_image(msg, chat_id)
             dt = getattr(msg, "date", None)
             base = {
                 "web": g["web"], "chat_id": chat_id, "message_id": int(msg.id),
@@ -398,15 +397,22 @@ class AdjustRefs:
                 "order_no": extract_order_no(text, refs),
                 "msg_link": tg_link(peer_id(str(raw_chat_id), chat_id), msg.id),
                 "msg_time": dt.isoformat() if dt else None,
-                "image_path": path, "image_url": url,
             }
             rows = [{**base, "ref": r, "prefix": p} for r, p in todo]
-            try:
+            try:                                       # บันทึกเลขก่อน (ขึ้นใน K36 ทันที) แล้วค่อยใส่รูปตามหลัง
                 await self._db(lambda: self.db.from_(REFS_TABLE).upsert(
                     rows, on_conflict="ref", ignore_duplicates=True).execute())
             except Exception as e:
                 logger.error(f"[ADJUST] บันทึกเลขไม่สำเร็จ {refs}: {e}")
                 return 0
+            path, url = await self._upload_image(msg, chat_id)
+            if path:
+                new_refs = [r for r, _ in todo]
+                try:
+                    await self._db(lambda: self.db.from_(REFS_TABLE).update({"image_path": path, "image_url": url})
+                                   .in_("ref", new_refs).execute())
+                except Exception as e:
+                    logger.warning(f"[ADJUST] ใส่รูปให้ {new_refs} ไม่สำเร็จ: {e}")
             logger.info(f"[ADJUST] {g['web']} · {', '.join(r for r, _ in todo)}"
                         f"{' (มีรูป)' if url else ''} จาก {sender_name or sender_id or '?'}")
             return len(rows)
@@ -543,15 +549,16 @@ class AdjustRefs:
                 "msg_link": tg_link(peer_id(str(raw_chat_id), chat_id), msg.id),
                 "seen_at": dt.isoformat() if dt else datetime.now(timezone.utc).isoformat()}
         rows = [{**seen, "ref": r} for r, _ in found]
-        try:
-            await self._db(lambda: self.db.from_(DEST_TABLE).upsert(
-                rows, on_conflict="chat_id,message_id,ref", ignore_duplicates=True).execute())
-        except Exception as e:
-            logger.warning(f"[ADJUST] บันทึกเลขในกลุ่มปลายทางไม่สำเร็จ: {e}")
-        n = 0
-        for r, _ in found:
-            n += await self._mark_done(r, {**seen, "ref": r})
-        return n
+
+        async def record():
+            try:
+                await self._db(lambda: self.db.from_(DEST_TABLE).upsert(
+                    rows, on_conflict="chat_id,message_id,ref", ignore_duplicates=True).execute())
+            except Exception as e:
+                logger.warning(f"[ADJUST] บันทึกเลขในกลุ่มปลายทางไม่สำเร็จ: {e}")
+        # บันทึกว่าเห็น + เปลี่ยนสถานะ ทำพร้อมกัน (ไม่ต้องรอกัน → ✅ ขึ้นเร็วขึ้น)
+        res = await asyncio.gather(record(), *[self._mark_done(r, {**seen, "ref": r}) for r, _ in found])
+        return sum(res[1:])
 
     async def _apply_dest_seen(self, refs: list[str]) -> None:
         try:

@@ -305,10 +305,20 @@ async def scenario():
     check("new saved", (n, r["web"], r["chat_id"], r["message_id"], r["msg_link"], r["sender_name"]),
           (1, "Jun88", "1234567890", 10, "https://t.me/c/1234567890/10", "RC-Ruby"))
     check("image stored", (r["image_url"] or "").startswith("https://cdn/") and r["image_path"] in db.files, True)
+    # เลขต้องถูกบันทึกก่อนอัปโหลดรูป (ขึ้นใน K36 ทันที รูปตามมาทีหลัง)
+    orig_up = ar._upload_image
+    seen_at_upload = {}
+    async def spy(msg, chat_id):
+        seen_at_upload["row"] = dict(refs().get("BD20261218172345FAST") or {}) or None
+        return await orig_up(msg, chat_id)
+    ar._upload_image = spy
+    await ar.on_new_message(Msg(9, "BD20261218172345FAST", photo=True), -1001234567890)
+    ar._upload_image = orig_up
+    check("saved before image upload, image added after", (seen_at_upload["row"] is not None, (seen_at_upload["row"] or {}).get("image_url"), bool(refs()["BD20261218172345FAST"]["image_url"])), (True, None, True))
     check("dup ignored", await ar.on_new_message(Msg(11, "ส่งซ้ำ BD20261218172345mI4Pf"), -1001234567890), 0)
     await ar.on_new_message(Msg(12, "商户订单号：1711801951011\n➤单号:MKD2026112409260016577140"), -1001234567890)
     r = refs()["MKD2026112409260016577140"]
-    check("mkd no image + order", (r["image_url"], r["order_no"]), (None, "1711801951011"))
+    check("mkd no image + order", (r.get("image_url"), r["order_no"]), (None, "1711801951011"))
     check("other group ignored", await ar.on_new_message(Msg(13, "BD20261218172345XXXX"), -100999), 0)
     check("no ref ignored", await ar.on_new_message(Msg(14, "สวัสดี BD"), -1001234567890), 0)
     await ar.on_new_message(Msg(15, "BD99990000000001"), -555)
