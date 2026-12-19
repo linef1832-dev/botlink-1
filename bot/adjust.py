@@ -45,7 +45,9 @@ MIN_BODY_LEN = 8                  # หลังตัวขึ้นต้น�
 CONFIG_EVERY = 30                 # วินาที — โหลดกลุ่ม/ตัวขึ้นต้นใหม่
 ASSIGN_EVERY = 10                 # วินาที — ดูงานที่เพิ่งกดมอบหมาย
 WAIT_RETRY = 60                   # วินาที — ยังไม่มีคนว่าง ลองหาใหม่ทุกเท่านี้
-REMIND_BEFORE_MIN = 10            # เตือนก่อนเลิกกะกี่นาที
+REMIND_BEFORE_MIN = 10            # ก่อนเลิกกะกี่นาที → มอบหมายงานที่ค้างอัตโนมัติ (ให้คนกะที่กำลังจะเลิกก่อน)
+DEPTS_KEY = "adjust_depts"        # แผนกที่รับงานปรับยอด (JSON list) · ว่าง/ไม่มี = ทุกแผนก
+SHIFT_END_BY = "บอท (ก่อนเลิกกะ)"
 IMAGE_KEEP_DAYS = 7
 CLEAN_EVERY = 3600                # วินาที
 BACKFILL_HOURS = 3                # เปิดบอทใหม่ → ไล่เก็บข้อความย้อนหลังกี่ชั่วโมง
@@ -159,6 +161,17 @@ def shift_end_near(shift: dict, now: datetime, before_min: int = 10) -> datetime
     return None
 
 
+def parse_depts(v) -> set[str]:
+    """settings.adjust_depts (JSON list ของรหัสแผนก) → set ตัวเล็ก · ว่าง/อ่านไม่ออก = ทุกแผนก"""
+    try:
+        lst = json.loads(v) if isinstance(v, str) else v
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(lst, list):
+        return set()
+    return {str(x).strip().lower() for x in lst if str(x).strip()}
+
+
 def parse_recheck_min(v) -> int:
     """settings.adjust_recheck_min → นาที (ไม่ใส่/อ่านไม่ออก = ค่าเริ่มต้น · 0 = ปิด · ต่ำสุด 2 นาที สูงสุด 1 วัน)"""
     try:
@@ -230,8 +243,7 @@ class AdjustRefs:
         self.config_loaded = False
         self._rr_last: dict[str, float] = {}         # discord_id → เวลาที่ได้งานล่าสุด (วนกันไป)
         self._wait_tried: dict[int, float] = {}      # ref id → เวลาที่ลองหาคนล่าสุด
-        self._reminded: set[tuple[str, str]] = set() # (กะ, วันที่) ที่เตือนก่อนเลิกกะแล้ว
-        self._remind_pending: dict[tuple[str, str], set[str]] = {}   # (กะ, วันที่) → เว็บที่ยังเตือนไม่ได้ (ไม่มีคนว่าง)
+        self.depts: set[str] = set()          # แผนกที่รับงาน (ว่าง = ทุกแผนก)
         self._lock = asyncio.Lock()
         self._msg_locks: dict[tuple[str, int], asyncio.Lock] = {}
         self._backfilled_for = None
@@ -271,7 +283,7 @@ class AdjustRefs:
             return
         try:
             g = await self._db(lambda: self.db.from_(GROUPS_TABLE).select("web, chat_id, name, active, kind").execute())
-            p = await self._db(lambda: self.db.from_("settings").select("key, value").in_("key", [PREFIX_KEY, RECHECK_KEY]).execute())
+            p = await self._db(lambda: self.db.from_("settings").select("key, value").in_("key", [PREFIX_KEY, RECHECK_KEY, DEPTS_KEY]).execute())
         except Exception as e:
             if not self.config_loaded:
                 logger.warning(f"[ADJUST] โหลดตั้งค่าไม่ได้ (ยังไม่ได้สร้างตาราง?): {e}")
@@ -290,6 +302,10 @@ class AdjustRefs:
         raw = conf.get(PREFIX_KEY)
         prefixes = parse_prefixes(raw) if raw is not None else list(DEFAULT_PREFIXES)
         self.recheck_min = parse_recheck_min(conf.get(RECHECK_KEY))
+        depts = parse_depts(conf.get(DEPTS_KEY))
+        if depts != self.depts:
+            logger.info(f"[ADJUST] แผนกที่รับงานปรับยอด: {', '.join(sorted(depts)) or 'ทุกแผนก'}")
+        self.depts = depts
         if groups != self.groups or dests != self.dests or prefixes != self.prefixes or not self.config_loaded:
             logger.info(f"[ADJUST] ฟังกลุ่มต้นทาง {len(groups)} · ปลายทาง {len(dests)} · ตัวขึ้นต้น {', '.join(prefixes) or '-'}")
         self.groups, self.dests, self.prefixes = groups, dests, prefixes
@@ -440,10 +456,12 @@ class AdjustRefs:
             except Exception:
                 pass
         final_ref = patch.get("ref", row["ref"])
-        if row.get("status") == "done" and final_ref != row["ref"]:
-            # แก้เลขหลังดำเนินการแล้ว: เลขใหม่ยังไม่เคย Forward ไปกลุ่มที่ถูก → กลับเป็นรอตรวจ
+        reopened = row.get("status") == "done" and final_ref != row["ref"]
+        if reopened:
+            # แก้เลขหลังดำเนินการแล้ว: เลขใหม่ยังไม่เคย Forward ไปกลุ่มที่ถูก → ยังไม่ดำเนินการ
             # (done_* เดิมเก็บไว้ให้ K36 บอกว่าเลขเดิม Forward ไปแล้ว · ถ้าเลขใหม่เคย Forward แล้ว ด้านล่างจะกลับเป็น done เอง)
-            patch.update(status="pending", edited_after="done", assign_note=None)
+            # เคยมอบหมายให้ใคร → งานกลับไปที่คนเดิม (แจ้งด้านล่าง) · ไม่เคย → รอตรวจ
+            patch.update(status="assigned" if row.get("assigned_to") else "pending", edited_after="done", assign_note=None)
         if not await self._patch(row["id"], patch):
             return
         old = row["ref"]
@@ -452,6 +470,30 @@ class AdjustRefs:
             await self._notify_edit_after_assign(row, new_ref)
         if final_ref != row["ref"]:                    # เลขใหม่เคยถูก Forward ไว้แล้ว → ดำเนินการแล้ว / ส่งผิดกลุ่ม
             await self._apply_dest_seen([final_ref])
+        if reopened and row.get("assigned_to"):
+            await self._notify_reopened(row["id"], row["ref"])
+
+    async def _notify_reopened(self, rid: int, old_ref: str) -> None:
+        """เลขถูกแก้หลังทำรายการแล้ว และเลขใหม่ยังไม่ได้ Forward → แท็กคนรับงานเดิม (ข้อความนี้เป็นข้อความงานใหม่ของเลขนี้)
+        ส่งหาคนเดิมไม่ได้ → ให้บอทมอบหมายอัตโนมัติให้คนว่างแทน"""
+        try:
+            res = await self._db(lambda: self.db.from_(REFS_TABLE).select("*").eq("id", rid).execute())
+        except Exception:
+            return
+        row = (res.data or [None])[0]
+        if not row or row.get("status") == "done":
+            return                                     # เลขใหม่เคย Forward แล้ว → จบ ไม่ต้องแจ้ง
+        did = str(row.get("assigned_to") or "")
+        text = self._assign_text(row, f"<@{did}>", orig_ref=old_ref,
+                                 extra=f"⚠️ **เลขถูกแก้หลังทำรายการแล้ว** — `{old_ref}` ทำไปแล้ว แต่ข้อความต้นทางเปลี่ยนเป็น `{row['ref']}` ต้องตรวจและ Forward เลขใหม่")
+        ch, sent = await self._send_to_assignee(row, text, reply=False)
+        if sent is not None:
+            await self._patch(rid, {"assigned_channel_id": str(ch.id), "assigned_message_id": str(sent.id),
+                                    "assigned_at": datetime.now(timezone.utc).isoformat()})
+            logger.info(f"[ADJUST] ✏️ แจ้ง {row.get('assigned_name') or did}: {old_ref} → {row['ref']} หลังทำรายการแล้ว")
+        else:
+            await self._patch(rid, {"status": "assign", "assign_to": None, "assign_by": "บอท (เลขถูกแก้หลังทำรายการ)",
+                                    "assign_at": datetime.now(timezone.utc).isoformat()})
 
     async def on_deleted(self, raw_chat_id, msg_ids: list[int]) -> None:
         ids = [int(i) for i in (msg_ids or []) if i]
@@ -463,7 +505,7 @@ class AdjustRefs:
         if chat_id and chat_id not in self.groups:
             return
         try:
-            q = self.db.from_(REFS_TABLE).select("id, ref, chat_id, msg_link").in_("message_id", ids).eq("deleted", False)
+            q = self.db.from_(REFS_TABLE).select("*").in_("message_id", ids).eq("deleted", False)
             if chat_id:
                 q = q.eq("chat_id", chat_id)
             res = await self._db(lambda: q.execute())
@@ -478,6 +520,12 @@ class AdjustRefs:
         for r in rows:
             if await self._patch(r["id"], {"deleted": True, "deleted_at": now_iso}):
                 logger.info(f"[ADJUST] 🗑️ ข้อความของ {r['ref']} ถูกลบ")
+                if r.get("status") == "assigned" and r.get("assigned_to"):
+                    # มอบหมายแล้วแต่ข้อความต้นทางถูกลบ → แจ้งคนรับงาน (ตอบใต้ข้อความมอบหมายงาน)
+                    did = str(r["assigned_to"])
+                    ch, msg = await self._send_to_assignee(
+                        r, f"⚠️ <@{did}> ข้อความต้นทางของเลข `{r['ref']}` (เว็บ {r.get('web') or '-'}) ถูกลบ — ตรวจกับคนส่งก่อนทำ")
+                    await self._track_notice(r, ch, msg)
 
     # ---------------- กลุ่มปลายทาง (✅ ดำเนินการแล้ว) ----------------
     async def on_dest_message(self, msg, raw_chat_id) -> int:
@@ -552,8 +600,8 @@ class AdjustRefs:
             return 0
         self._wait_tried.pop(row["id"], None)
         logger.info(f"[ADJUST] ✅ {ref} ดำเนินการแล้ว (Forward โดย {seen.get('sender_name') or '?'})")
-        if row.get("status") == "assigned":
-            await self._react_done(row)
+        if row.get("assigned_message_id") or row.get("notice_message_ids"):
+            await self._cleanup_discord(row)           # ดำเนินการแล้ว → ลบข้อความงานนี้ใน Discord
         return 1
 
     async def _mark_wrong(self, row: dict, seen: dict) -> None:
@@ -564,15 +612,6 @@ class AdjustRefs:
         patch = wrong_patch(seen)
         if await self._patch(row["id"], patch):
             logger.info(f"[ADJUST] ⚠️ {row['ref']} ส่งผิดกลุ่ม: เลขของ {row.get('web')} แต่ Forward ไปกลุ่มของ {seen.get('web')} — ยังไม่นับว่าดำเนินการ")
-
-    async def _react_done(self, row: dict) -> None:
-        try:
-            ch = self.bot.get_channel(int(row.get("assigned_channel_id") or 0))
-            if ch is not None and row.get("assigned_message_id"):
-                m = await ch.fetch_message(int(row["assigned_message_id"]))
-                await m.add_reaction("✅")
-        except Exception as e:
-            logger.debug(f"[ADJUST] ติด ✅ ที่ข้อความมอบหมายไม่ได้: {e}")
 
     async def on_dest_deleted(self, chat_id: str, ids: list[int]) -> None:
         """ข้อความในกลุ่มปลายทางถูกลบ → ถ้าเป็นข้อความที่ทำให้เลข "ดำเนินการแล้ว" และไม่มีข้อความอื่นของเลขนั้นเหลือ → กลับเป็นรอตรวจ"""
@@ -818,11 +857,14 @@ class AdjustRefs:
                 return m, m.voice.channel
         return None, None
 
-    def duty_people(self, web: str) -> list[str]:
-        """discord_id ของคนที่ดูแลเว็บนี้ในกะปัจจุบัน (จากตารางหน้าที่)"""
+    def duty_people(self, web: str, all_depts: bool = False) -> list[str]:
+        """discord_id ของคนที่ดูแลเว็บนี้ในกะปัจจุบัน (จากตารางหน้าที่) · กรองเฉพาะแผนกที่รับงานปรับยอด (ถ้าตั้งไว้)"""
         w = (web or "").strip().lower()
-        return [did for did, webs in (self.get_today_web() or {}).items()
-                if any(str(x).strip().lower() == w for x in (webs or []))]
+        out = [did for did, webs in (self.get_today_web() or {}).items()
+               if any(str(x).strip().lower() == w for x in (webs or []))]
+        if self.depts and not all_depts:
+            out = [d for d in out if str(self._employee_by_did(d).get("department") or "").strip().lower() in self.depts]
+        return out
 
     def available(self, did: str, need_stream: bool = True) -> tuple[object, object] | None:
         m, ch = self._member_state(did)
@@ -848,16 +890,107 @@ class AdjustRefs:
         return out
 
     # ---------------- มอบหมายงาน ----------------
-    def _assign_text(self, row: dict, member) -> str:
-        lines = [f"📌 {member.mention} มีงาน **ปรับยอดเข้าบริษัท** · เว็บ **{row.get('web') or '-'}**",
-                 f"เลข: `{row['ref']}`"]
+    def _assign_text(self, row: dict, mention: str, orig_ref: str | None = None, gone: bool = False,
+                     extra: str | None = None) -> str:
+        """ข้อความมอบหมายงาน · orig_ref = เลขเดิมก่อนถูกแก้ (ขีดฆ่า) · gone = ข้อความต้นทางไม่มีเลขนี้แล้ว"""
+        lines = [f"📌 {mention} มีงาน **ปรับยอดเข้าบริษัท** · เว็บ **{row.get('web') or '-'}**"]
+        if gone:
+            lines.append(f"เลข: ~~`{orig_ref or row['ref']}`~~ ⚠️ ข้อความต้นทางไม่มีเลขนี้แล้ว — ตรวจกับคนส่งก่อนทำ")
+        elif orig_ref and orig_ref != row["ref"]:
+            lines.append(f"เลข: ~~`{orig_ref}`~~ → `{row['ref']}` ✏️ เลขถูกแก้ ใช้เลขใหม่นี้")
+        else:
+            lines.append(f"เลข: `{row['ref']}`")
         if row.get("order_no"):
             lines.append(f"ออเดอร์: `{row['order_no']}`")
         if row.get("msg_link"):
             lines.append(f"🔗 ข้อความต้นทาง: <{row['msg_link']}>")
+        if extra:
+            lines.append(extra)
         return "\n".join(lines)
 
-    async def process_assignments(self) -> None:
+    # ---------------- ข้อความใน Discord ของงานแต่ละเลข ----------------
+    @staticmethod
+    def _notices(row: dict) -> list[tuple[int, int]]:
+        out = []
+        for part in str(row.get("notice_message_ids") or "").split(","):
+            c, _, m = part.strip().partition(":")
+            if c.isdigit() and m.isdigit():
+                out.append((int(c), int(m)))
+        return out
+
+    async def _fetch(self, cid, mid):
+        try:
+            ch = self.bot.get_channel(int(cid or 0))
+            if ch is None or not mid:
+                return ch, None
+            return ch, await ch.fetch_message(int(mid))
+        except Exception:
+            return None, None
+
+    async def _send_to_assignee(self, row: dict, text: str, reply: bool = True):
+        """ส่งข้อความหาคนรับงาน: ตอบใต้ข้อความมอบหมายงาน (ถ้ายังอยู่) · ไม่งั้นส่งเข้าห้องที่เขาอยู่ตอนนี้ / ห้องเดิม
+        คืน (ห้อง, ข้อความ) หรือ (None, None)"""
+        did = str(row.get("assigned_to") or "")
+        am = discord.AllowedMentions(users=[discord.Object(int(did))] if did.isdigit() else [], roles=False, everyone=False)
+        try:
+            if reply and row.get("assigned_message_id"):
+                ch, msg = await self._fetch(row.get("assigned_channel_id"), row.get("assigned_message_id"))
+                if msg is not None:
+                    return ch, await msg.reply(text, allowed_mentions=am, mention_author=False)
+            ch = None
+            if did:
+                _, vc = self._member_state(did)
+                if vc is not None and not self.is_destination(vc.id):
+                    ch = vc
+            if ch is None and row.get("assigned_channel_id"):
+                ch = self.bot.get_channel(int(row["assigned_channel_id"]))
+            if ch is None:
+                return None, None
+            return ch, await ch.send(text, allowed_mentions=am)
+        except Exception as e:
+            logger.warning(f"[ADJUST] ส่งข้อความหาคนรับงาน ({row.get('ref')}) ไม่สำเร็จ: {e}")
+            return None, None
+
+    async def _track_notice(self, row: dict, ch, msg) -> None:
+        if ch is None or msg is None:
+            return
+        ids = [f"{c}:{m}" for c, m in self._notices(row)] + [f"{ch.id}:{msg.id}"]
+        row["notice_message_ids"] = ",".join(ids[-20:])
+        await self._patch(row["id"], {"notice_message_ids": row["notice_message_ids"]})
+
+    async def _cleanup_discord(self, row: dict) -> None:
+        """งานจบ (ดำเนินการแล้ว / ตรวจสอบแล้ว / มอบหมายใหม่) → ลบข้อความมอบหมายงาน + ข้อความแจ้งของเลขนี้ใน Discord"""
+        targets = self._notices(row)
+        if row.get("assigned_message_id") and str(row.get("assigned_channel_id") or "").isdigit():
+            targets.append((int(row["assigned_channel_id"]), int(row["assigned_message_id"])))
+        if not targets:
+            return
+        for cid, mid in targets:
+            _, msg = await self._fetch(cid, mid)
+            if msg is not None:
+                try:
+                    await msg.delete()
+                except Exception as e:
+                    logger.debug(f"[ADJUST] ลบข้อความ Discord ({row.get('ref')}) ไม่ได้: {e}")
+        row["assigned_message_id"] = row["notice_message_ids"] = None
+        await self._patch(row["id"], {"assigned_message_id": None, "notice_message_ids": None})
+
+    async def cleanup_closed(self) -> None:
+        """งานที่ปิดจาก K36 (ตรวจสอบแล้ว) หรือเสร็จแล้วแต่ยังมีข้อความค้างใน Discord → ลบให้"""
+        rows: dict[int, dict] = {}
+        for col in ("assigned_message_id", "notice_message_ids"):
+            try:
+                res = await self._db(lambda: self.db.from_(REFS_TABLE).select("*").in_("status", ["checked", "done"])
+                                     .not_.is_(col, "null").limit(100).execute())
+            except Exception as e:
+                logger.debug(f"[ADJUST] หาข้อความค้างใน Discord ไม่ได้: {e}")
+                return
+            for r in res.data or []:
+                rows[r["id"]] = r
+        for r in rows.values():
+            await self._cleanup_discord(r)
+
+    async def process_assignments(self, now_th: datetime | None = None) -> None:
         try:
             res = await self._db(lambda: self.db.from_(REFS_TABLE).select("*")
                                  .in_("status", list(ACTIVE_STATUSES)).eq("deleted", False).order("id").execute())
@@ -870,9 +1003,9 @@ class AdjustRefs:
             if row["status"] == "waiting" and now - self._wait_tried.get(rid, -1e9) < WAIT_RETRY:
                 continue
             self._wait_tried[rid] = now
-            await self._assign_one(row)
+            await self._assign_one(row, now_th)
 
-    async def _assign_one(self, row: dict) -> None:
+    async def _assign_one(self, row: dict, now_th: datetime | None = None) -> None:
         web = row.get("web") or ""
         chosen = None
         want = str(row.get("assign_to") or "").strip()
@@ -883,20 +1016,27 @@ class AdjustRefs:
                           "name": self.staff_name(want) or getattr(st[0], "display_name", want)}
             note = f"{self.staff_name(want) or want} ไม่ได้อยู่ห้องทำงาน หรือกำลังพัก — รอให้กลับมา"
         else:
-            chosen = pick_person(self.candidates(web), self._rr_last)
-            note = (f"ยังไม่มีคนว่างที่ดูแลเว็บ {web} (ต้องอยู่ห้องทำงาน · ไม่ได้พัก · แชร์จออยู่)"
-                    if self.duty_people(web) else f"ไม่มีใครถูกจัดหน้าที่เว็บ {web} ในกะนี้")
+            chosen = pick_person(self.candidates(web, prefer_shift=self.ending_shift(now_th or datetime.now(TH_TZ))), self._rr_last)
+            if not self.duty_people(web, all_depts=True):
+                note = f"ไม่มีใครถูกจัดหน้าที่เว็บ {web} ในกะนี้"
+            elif not self.duty_people(web):
+                note = f"คนที่ดูแลเว็บ {web} ในกะนี้ ไม่ได้อยู่แผนกที่รับงานปรับยอด"
+            else:
+                note = f"ยังไม่มีคนว่างที่ดูแลเว็บ {web} (ต้องอยู่ห้องทำงาน · ไม่ได้พัก · แชร์จออยู่)"
         if chosen is None:
             if row["status"] != "waiting" or row.get("assign_note") != note:
                 await self._patch(row["id"], {"status": "waiting", "assign_note": note})
                 logger.info(f"[ADJUST] ⏳ {row['ref']}: {note}")
             return
         member, ch = chosen["member"], chosen["channel"]
+        if row.get("assigned_message_id") or row.get("notice_message_ids"):
+            await self._cleanup_discord(row)           # มอบหมายใหม่ → ลบข้อความงานเดิมใน Discord
         embed = None
         if row.get("image_url") and not row.get("image_expired"):
             embed = discord.Embed().set_image(url=row["image_url"])
         try:
-            sent = await ch.send(self._assign_text(row, member), embed=embed,
+            orig = row.get("edited_from") if row.get("edited") else None
+            sent = await ch.send(self._assign_text(row, member.mention, orig_ref=orig), embed=embed,
                                  allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False))
         except Exception as e:
             note = f"ส่งเข้าห้อง {getattr(ch, 'name', '?')} ไม่สำเร็จ: {str(e)[:120]}"
@@ -912,76 +1052,53 @@ class AdjustRefs:
         logger.info(f"[ADJUST] ✅ {row['ref']} → {chosen['name']} (#{getattr(ch, 'name', ch.id)})")
 
     async def _notify_edit_after_assign(self, row: dict, new_ref: str | None) -> None:
+        """เลขถูกแก้หลังมอบหมาย → แก้ข้อความมอบหมายงานเดิมเป็น ~~เลขเดิม~~ → เลขใหม่ (ไม่ส่งข้อความใหม่)
+        ข้อความเดิมหาไม่เจอ → ส่งข้อความมอบหมายงานใหม่ (พร้อมเลขที่ถูกต้อง) แทน"""
         did = str(row.get("assigned_to") or "")
-        try:
-            ch = self.bot.get_channel(int(row.get("assigned_channel_id") or 0))
-        except (TypeError, ValueError):
-            ch = None
-        if ch is None:
-            return
-        mention = f"<@{did}>" if did else ""
-        change = f"~~{row['ref']}~~ → **{new_ref}** ใช้เลขใหม่นี้แทน" if new_ref else \
-            f"~~{row['ref']}~~ → ข้อความต้นทางไม่มีเลขนี้แล้ว ตรวจสอบก่อนส่งต่อ"
-        text = f"⚠️ {mention} เลขถูกแก้ไข (เว็บ {row.get('web') or '-'}): {change}"
-        am = discord.AllowedMentions(users=[discord.Object(int(did))] if did.isdigit() else [], roles=False, everyone=False)
-        try:
-            ref_msg = None
-            if row.get("assigned_message_id"):
-                try:
-                    ref_msg = await ch.fetch_message(int(row["assigned_message_id"]))
-                except Exception:
-                    ref_msg = None
-            if ref_msg is not None:
-                await ref_msg.reply(text, allowed_mentions=am, mention_author=False)
-            else:
-                await ch.send(text, allowed_mentions=am)
-        except Exception as e:
-            logger.warning(f"[ADJUST] แจ้งเลขถูกแก้ ({row['ref']}) ไม่สำเร็จ: {e}")
-
-    # ---------------- เตือนก่อนเลิกกะ ----------------
-    async def remind_tick(self, now: datetime) -> None:
-        for s in list(nickname.REG.shifts):
-            end = shift_end_near(s, now, REMIND_BEFORE_MIN)
-            if end is None:
-                continue
-            key = (s["id"], end.strftime("%Y-%m-%d %H:%M"))
-            if key in self._reminded and not self._remind_pending.get(key):
-                continue
-            first = key not in self._reminded
-            self._reminded.add(key)
-            if len(self._reminded) > 200:
-                self._reminded = {key}
+        orig = row.get("edited_from") or row["ref"]
+        cur = dict(row, ref=new_ref or row["ref"])
+        text = self._assign_text(cur, f"<@{did}>" if did else "", orig_ref=orig, gone=not new_ref)
+        _, msg = await self._fetch(row.get("assigned_channel_id"), row.get("assigned_message_id"))
+        if msg is not None:
             try:
-                res = await self._db(lambda: self.db.from_(REFS_TABLE).select("ref, web, msg_time")
-                                     .eq("status", "pending").eq("deleted", False).order("msg_time").execute())
+                await msg.edit(content=text)
+                logger.info(f"[ADJUST] ✏️ แก้ข้อความมอบหมายงาน {orig} → {new_ref or '(ไม่มีเลขแล้ว)'}")
+                return
             except Exception as e:
-                logger.warning(f"[ADJUST] อ่านเลขที่รอตรวจไม่ได้: {e}")
-                continue
-            by_web: dict[str, list[str]] = {}
-            for r in res.data or []:
-                by_web.setdefault(r.get("web") or "", []).append(r["ref"])
-            todo = set(by_web) if first else (self._remind_pending.get(key, set()) & set(by_web))
-            left: set[str] = set()
-            for web in sorted(todo):
-                refs = by_web[web]
-                who = pick_person(self.candidates(web, prefer_shift=s["id"]), self._rr_last)
-                if who is None:
-                    left.add(web)
-                    continue
-                shown = "\n".join(f"`{x}`" for x in refs[:10]) + (f"\n… และอีก {len(refs) - 10} รายการ" if len(refs) > 10 else "")
-                text = (f"⏰ {who['member'].mention} อีกไม่ถึง {REMIND_BEFORE_MIN} นาทีจะเลิก{s['id']} — "
-                        f"เว็บ **{web}** ยังมีเลขปรับยอด **รอตรวจ {len(refs)} รายการ**\n{shown}\n"
-                        f"ตรวจที่ K36 → ยอด & ตรวจสอบ → ปรับยอดเข้าบริษัท")
-                try:
-                    await who["channel"].send(text, allowed_mentions=discord.AllowedMentions(
-                        users=[who["member"]], roles=False, everyone=False))
-                    logger.info(f"[ADJUST] ⏰ เตือน {who['name']} เว็บ {web} รอตรวจ {len(refs)}")
-                except Exception as e:
-                    logger.warning(f"[ADJUST] เตือนก่อนเลิกกะ ({web}) ไม่สำเร็จ: {e}")
-                    left.add(web)
-            self._remind_pending[key] = left               # ไม่มีคนว่าง → ลองใหม่รอบถัดไปจนกว่าจะเลิกกะ
-            if left and first:
-                logger.info(f"[ADJUST] ⏰ ยังเตือนไม่ได้ (ไม่มีคนว่าง): {', '.join(sorted(left))}")
+                logger.warning(f"[ADJUST] แก้ข้อความมอบหมายงาน ({orig}) ไม่ได้ → ส่งใหม่: {e}")
+        ch, sent = await self._send_to_assignee(dict(row, assigned_message_id=None), text, reply=False)
+        if sent is not None:
+            await self._patch(row["id"], {"assigned_channel_id": str(ch.id), "assigned_message_id": str(sent.id)})
+
+    # ---------------- ก่อนเลิกกะ: มอบหมายงานที่ค้างอัตโนมัติ ----------------
+    def ending_shift(self, now: datetime) -> str | None:
+        """กะที่จะเลิกภายใน REMIND_BEFORE_MIN นาที (None = ไม่อยู่ในช่วงก่อนเลิกกะ)"""
+        for s in list(nickname.REG.shifts):
+            if shift_end_near(s, now, REMIND_BEFORE_MIN) is not None:
+                return s["id"]
+        return None
+
+    async def remind_tick(self, now: datetime) -> int:
+        """ช่วง 10 นาทีก่อนเลิกกะ: เลขที่ยัง "รอตรวจ" ทุกเลข (ค้างมาก่อน + เข้ามาใหม่ระหว่างนั้น) → มอบหมายงานอัตโนมัติ
+        (ส่งต่อให้ process_assignments เลือกคน — ช่วงนี้เลือกคนของกะที่กำลังจะเลิกก่อน)"""
+        shift = self.ending_shift(now)
+        if shift is None:
+            return 0
+        try:
+            res = await self._db(lambda: self.db.from_(REFS_TABLE).select("id, ref, web")
+                                 .eq("status", "pending").eq("deleted", False).execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] อ่านเลขที่รอตรวจไม่ได้: {e}")
+            return 0
+        n = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for r in res.data or []:
+            ok = await self._patch(r["id"], {"status": "assign", "assign_to": None, "assign_by": SHIFT_END_BY,
+                                             "assign_at": now_iso, "assign_note": None})
+            if ok:
+                n += 1
+                logger.info(f"[ADJUST] ⏰ ก่อนเลิก{shift}: มอบหมาย {r.get('web')} {r['ref']} อัตโนมัติ")
+        return n
 
     # ---------------- ลบรูปเก่า ----------------
     async def clean_images(self) -> None:
@@ -1020,7 +1137,7 @@ class AdjustRefs:
         else:
             await self.bot.wait_until_ready()
         logger.info("[ADJUST] เริ่มทำงาน")
-        last_cfg = last_clean = last_remind = 0.0
+        last_cfg = last_clean = last_closed = 0.0
         last_recheck = asyncio.get_running_loop().time()   # รอบแรกทำตอนเปิดบอทอยู่แล้ว (backfill)
         loop = asyncio.get_running_loop()
         while True:
@@ -1039,9 +1156,13 @@ class AdjustRefs:
                 if self.config_loaded:
                     async with self._lock:
                         await self.process_assignments()
-                    if t - last_remind >= 30:
-                        last_remind = t
-                        await self.remind_tick(datetime.now(TH_TZ))
+                    now_th = datetime.now(TH_TZ)
+                    if await self.remind_tick(now_th):          # ก่อนเลิกกะ → มอบหมายอัตโนมัติ แล้วส่งเลยรอบนี้
+                        async with self._lock:
+                            await self.process_assignments(now_th)
+                    if t - last_closed >= 60:
+                        last_closed = t
+                        await self.cleanup_closed()     # ปิดงานจาก K36 → ลบข้อความงานใน Discord
                     if t - last_clean >= CLEAN_EVERY:
                         last_clean = t
                         await self.clean_images()

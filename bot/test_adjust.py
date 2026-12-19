@@ -215,6 +215,14 @@ class Sent:
 
     async def reply(self, text, **kw):
         self.replies.append(text)
+        return await self.channel.send(text)
+
+    async def edit(self, content=None, **kw):
+        self.content, self.edits = content, getattr(self, "edits", 0) + 1
+
+    async def delete(self):
+        self.deleted = True
+        self.channel._msgs.pop(self.id, None)
 
     async def add_reaction(self, e):
         self.reactions = getattr(self, "reactions", []) + [e]
@@ -231,7 +239,12 @@ class Ch:
         return m
 
     async def fetch_message(self, mid):
+        if mid not in self._msgs:
+            raise LookupError("Unknown Message")
         return self._msgs[mid]
+
+    def live(self):
+        return [m for m in self.sent if not getattr(m, "deleted", False)]
 
 
 class Member:
@@ -347,7 +360,12 @@ async def scenario():
     await ar.on_edited_message(Msg(10, "50061740142986\nBD20261218172345NEWW"), -1001234567890)
     r = refs()["BD20261218172345NEWW"]
     check("edit after assigned keeps status", (r["status"], r["edited_after"]), ("assigned", "assigned"))
-    check("reply to original assignment", any("BD20261218172345NEWW" in t and f"<@{first}>" in t for t in sent.replies), True)
+    check("5: original assignment edited (old struck → new), no new message",
+          (sent.content.count("~~`BD20261218172345mI4Pf`~~ → `BD20261218172345NEWW`"), f"<@{first}>" in sent.content, sent.replies, sent.embed is not None),
+          (1, True, [], True))
+    await ar.on_edited_message(Msg(10, "50061740142986\nBD20261218172345NEW2"), -1001234567890)
+    check("5: edited twice → still one message, struck = original", (sent.content.count("~~`BD20261218172345mI4Pf`~~ → `BD20261218172345NEW2`"), sent.replies), (1, []))
+    await ar.on_edited_message(Msg(10, "50061740142986\nBD20261218172345NEWW"), -1001234567890)
 
     # --- ไม่มีคนว่าง → รอคนว่าง แล้วส่งเมื่อว่าง ---
     ON_BREAK.update({"1", "2"})
@@ -387,16 +405,40 @@ async def scenario():
                                   "open_time_ดึก": "20:00", "close_time_ดึก": "08:00"})
     await ar.on_new_message(Msg(50, "BD50000000000000"), -1001234567890)
     await ar.on_new_message(Msg(51, "BD51000000000000"), -1001234567890)
+    # ===== 7: ก่อนเลิกกะ 10 นาที → มอบหมายงานอัตโนมัติ (ให้คนกะที่กำลังจะเลิกก่อน) =====
     seen_ids = {m.id for m in ROOM1.sent + ROOM2.sent}
     new_msgs = lambda: [m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_ids]
-    await ar.remind_tick(datetime(2026, 12, 18, 19, 45, tzinfo=TH))
-    check("no remind 15 min before", new_msgs(), [])
-    await ar.remind_tick(datetime(2026, 12, 18, 19, 51, tzinfo=TH))
-    msgs = new_msgs()
-    check("remind sent once", len([m for m in msgs if "รอตรวจ" in m]), 1)
-    check("remind prefers ending shift (KAI)", any("<@1>" in m and "BD50000000000000" in m and "เว็บ **Jun88**" in m for m in msgs), True)
-    await ar.remind_tick(datetime(2026, 12, 18, 19, 53, tzinfo=TH))
-    check("remind not repeated", len(new_msgs()), 1)
+    t45, t51 = datetime(2026, 12, 18, 19, 45, tzinfo=TH), datetime(2026, 12, 18, 19, 51, tzinfo=TH)
+    check("7: ending shift", (ar.ending_shift(t45), ar.ending_shift(t51), ar.ending_shift(datetime(2026, 12, 19, 7, 55, tzinfo=TH))), (None, "กะเช้า", "กะดึก"))
+    check("7: nothing 15 min before", (await ar.remind_tick(t45), refs()["BD50000000000000"]["status"]), (0, "pending"))
+    pend = [x["ref"] for x in db.tables["adjust_refs"] if x["status"] == "pending" and not x.get("deleted")]
+    n = await ar.remind_tick(t51)
+    check("7: all pending → assign (by bot)", (n, all(refs()[x]["status"] == "assign" and refs()[x]["assign_by"] == A.SHIFT_END_BY for x in pend)), (len(pend), True))
+    ar._rr_last.clear(); ar._rr_last["1"] = 1e12                   # KAI เพิ่งได้งาน → ปกติจะไม่ได้ก่อน
+    await ar.process_assignments(t51)
+    r50 = refs()["BD50000000000000"]
+    check("7: one message per number, ending shift first (KAI กะเช้า over BEE กะกลาง)",
+          (r50["status"], r50["assigned_to"], len([m for m in new_msgs() if "BD50000000000000" in m]), len([m for m in new_msgs() if "BD51000000000000" in m])),
+          ("assigned", "1", 1, 1))
+    check("7: no reminder-style message anymore", any("อีกไม่ถึง" in m for m in new_msgs()), False)
+    # เลขเข้ามาใหม่ระหว่าง 19:50–20:00 → มอบหมายทันที
+    await ar.on_new_message(Msg(52, "BD52000000000000"), -1001234567890)
+    await ar.remind_tick(datetime(2026, 12, 18, 19, 58, tzinfo=TH))
+    await ar.process_assignments(datetime(2026, 12, 18, 19, 58, tzinfo=TH))
+    check("7: new number in window → assigned", refs()["BD52000000000000"]["status"], "assigned")
+    # หลังเลิกกะ → ไม่มอบหมายอัตโนมัติแล้ว
+    await ar.on_new_message(Msg(53, "BD53000000000000"), -1001234567890)
+    check("7: after shift end → stays pending", (await ar.remind_tick(datetime(2026, 12, 18, 20, 1, tzinfo=TH)), refs()["BD53000000000000"]["status"]), (0, "pending"))
+    # คนกะที่จะเลิกไม่ว่าง → ให้คนอีกกะแทน
+    await ar.on_new_message(Msg(54, "BD54000000000000"), -1001234567890)
+    ON_BREAK.add("1")
+    await ar.remind_tick(t51); await ar.process_assignments(t51)
+    check("7: ending shift busy → other shift", (refs()["BD54000000000000"]["status"], refs()["BD54000000000000"]["assigned_to"]), ("assigned", "2"))
+    ON_BREAK.clear()
+    # ข้อความถูกลบ / ตรวจสอบแล้ว → ไม่มอบหมาย
+    db.from_("adjust_refs").update({"status": "pending", "deleted": True}).eq("ref", "BD53000000000000").execute()
+    await ar.remind_tick(t51)
+    check("7: deleted not auto-assigned", refs()["BD53000000000000"]["status"], "pending")
 
     # --- ลบรูปเก่า ---
     old = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
@@ -407,6 +449,15 @@ async def scenario():
     r = refs()["BD60000000000000"]
     check("old image removed", (r["image_path"] in db.files, r["image_expired"], r["image_url"], r["msg_time"] < old or True), (False, True, None, True))
     check("new image kept", refs()["BD20261218172345NEWW"]["image_path"] in db.files, True)
+
+    import copy
+    async def auto_assigned_at_shift_end(ref):
+        """ช่วงก่อนเลิกกะ เลขนี้จะถูกมอบหมายอัตโนมัติไหม (ไม่ทิ้งผลไว้ในข้อมูล)"""
+        snap = copy.deepcopy(db.tables["adjust_refs"])
+        await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
+        hit = refs()[ref]["status"] == "assign"
+        db.tables["adjust_refs"][:] = snap
+        return hit
 
     # ================= กลุ่มปลายทาง → ✅ ดำเนินการแล้ว =================
     D1, D2, D3 = -1008880000001, -1008880000002, -1008880000003
@@ -429,7 +480,8 @@ async def scenario():
     room = ROOM1 if r["assigned_to"] == "1" else ROOM2 if r["assigned_to"] == "2" else ROOM1
     amsg = room._msgs[int(r["assigned_message_id"])]
     await ar.on_new_message(Msg(502, "fwd: BD72000000000000"), D2)
-    check("assigned → done + reaction", (refs()["BD72000000000000"]["status"], getattr(amsg, "reactions", [])), ("done", ["✅"]))
+    r72 = refs()["BD72000000000000"]
+    check("4: assigned → done → Discord message deleted", (r72["status"], getattr(amsg, "deleted", False), r72["assigned_message_id"], r72["assigned_name"] is not None), ("done", True, None, True))
     # รอคนว่าง → Forward → done (บอทไม่ส่งซ้ำ)
     await ar.on_new_message(Msg(73, "BD73000000000000"), -1001234567890)
     ON_BREAK.update({"1", "2", "5"})
@@ -446,10 +498,7 @@ async def scenario():
     r = refs()["BD74000000000000"]
     check("wrong group: not done, recorded", (r["status"], r.get("done_web"), r["wrong_web"], r["wrong_by"], r["wrong_link"]),
           ("pending", None, "MK8", "FWD-WRONG", "https://t.me/c/8880000003/504"))
-    seen_w = {m.id for m in ROOM1.sent + ROOM2.sent}
-    ar._reminded.clear()
-    await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
-    check("wrong group still reminded", any("BD74000000000000" in m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_w), True)
+    check("wrong group still auto-assigned before shift end", await auto_assigned_at_shift_end("BD74000000000000"), True)
     # ส่งใหม่ให้ถูกกลุ่ม → ดำเนินการแล้ว + เอาคำเตือนออก
     await ar.on_new_message(Msg(508, "BD74000000000000", sender="FWD-RIGHT"), D2)
     r = refs()["BD74000000000000"]
@@ -465,7 +514,7 @@ async def scenario():
     room = ROOM1 if r["assigned_to"] == "1" else ROOM2
     amsg = room._msgs[int(r["assigned_message_id"])]
     await ar.on_new_message(Msg(510, "BD76000000000000"), D3)
-    check("assigned + wrong group → still assigned, no ✅", (refs()["BD76000000000000"]["status"], getattr(amsg, "reactions", []), refs()["BD76000000000000"]["wrong_web"]), ("assigned", [], "MK8"))
+    check("assigned + wrong group → still assigned, message kept", (refs()["BD76000000000000"]["status"], getattr(amsg, "deleted", False), refs()["BD76000000000000"]["wrong_web"]), ("assigned", False, "MK8"))
     # ลบข้อความที่ส่งผิดกลุ่ม → เอาคำเตือนออก
     await ar.on_deleted(D3, [510])
     r = refs()["BD76000000000000"]
@@ -508,10 +557,7 @@ async def scenario():
           (r and r["status"], r and r["edited_from"], r and r["edited_after"], r and r["done_by"], "BD80000000000111" in refs()),
           ("pending", "BD80000000000111", "done", "KAI", False))
     check("A one row only", len([x for x in db.tables["adjust_refs"] if x["message_id"] == 80]), 1)
-    seen_a = {m.id for m in ROOM1.sent + ROOM2.sent}
-    ar._reminded.clear()
-    await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
-    check("A back in reminder", any("BD80000000000222" in m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_a), True)
+    check("A back in shift-end auto-assign", await auto_assigned_at_shift_end("BD80000000000222"), True)
     # B) Forward เลขใหม่ → ดำเนินการแล้ว
     await ar.on_new_message(Msg(521, "BD80000000000222", sender="BEE"), D1)
     r = refs()["BD80000000000222"]
@@ -575,11 +621,7 @@ async def scenario():
     await ar.on_deleted(D1, [999999])
     check("unrelated delete ignored", refs()["BD71000000000000"]["status"], "done")
     # done ไม่ถูกเตือนก่อนเลิกกะ
-    seen_ids2 = {m.id for m in ROOM1.sent + ROOM2.sent}
-    ar._reminded.clear()
-    await ar.remind_tick(datetime(2026, 12, 19, 19, 52, tzinfo=TH))
-    rem = [m.content for m in ROOM1.sent + ROOM2.sent if m.id not in seen_ids2]
-    check("done not in reminder", any("BD71000000000000" in m or "BD72000000000000" in m for m in rem), False)
+    check("done not auto-assigned", (await auto_assigned_at_shift_end("BD71000000000000"), await auto_assigned_at_shift_end("BD72000000000000")), (False, False))
 
     # --- ตั้งค่าโหลดจากฐานข้อมูล ---
     db.tables["adjust_groups"] = [{"web": "Jun88", "chat_id": "-1001234567890", "name": "g1", "active": True, "kind": "source"},
@@ -737,5 +779,141 @@ async def scenario_recheck():
 
 
 asyncio.run(scenario_recheck())
+
+async def scenario_discord():
+    """ข้อความใน Discord ของงาน + แผนก"""
+    db = DB()
+    ar = make(db, [Member("1", ROOM1), Member("2", ROOM2), Member("4", ROOM1)])
+    SRC, D1 = -1001234567890, -1008880000001
+    refs = lambda: {r["ref"]: r for r in db.tables.get("adjust_refs", [])}
+    ON_BREAK.clear(); ar._rr_last.clear()
+    async def assign(ref, to=None):
+        db.from_("adjust_refs").update({"status": "assign", "assign_to": to}).eq("ref", ref).execute()
+        await ar.process_assignments()
+        r = refs()[ref]
+        ch = {11: ROOM1, 12: ROOM2}[int(r["assigned_channel_id"])]
+        return r, ch._msgs[int(r["assigned_message_id"])]
+
+    # ----- 3: ลบข้อความต้นทางหลังมอบหมาย → แจ้งคนรับงาน (ตอบใต้ข้อความงาน)
+    await ar.on_new_message(Msg(100, "BD90000000000001"), SRC)
+    r, m = await assign("BD90000000000001")
+    did = r["assigned_to"]
+    await ar.on_deleted(SRC, [100])
+    r = refs()["BD90000000000001"]
+    note = m.replies[-1] if m.replies else ""
+    check("3: source deleted after assign → tag assignee under task message",
+          (r["deleted"], r["status"], f"<@{did}>" in note, "ถูกลบ" in note, "BD90000000000001" in note, bool(r["notice_message_ids"])),
+          (True, "assigned", True, True, True, True))
+    # ----- 4: ตรวจสอบแล้ว (จาก K36) → ลบข้อความงาน + ข้อความแจ้ง
+    notice_ids = [int(x.split(":")[1]) for x in r["notice_message_ids"].split(",")]
+    db.from_("adjust_refs").update({"status": "checked"}).eq("ref", "BD90000000000001").execute()
+    await ar.cleanup_closed()
+    r = refs()["BD90000000000001"]
+    allmsgs = {x.id: x for x in ROOM1.sent + ROOM2.sent}
+    check("4: checked in K36 → task + notice messages deleted", (getattr(m, "deleted", False), all(getattr(allmsgs[i], "deleted", False) for i in notice_ids), r["assigned_message_id"], r["notice_message_ids"]), (True, True, None, None))
+    await ar.cleanup_closed()                           # รอบต่อไปไม่มีอะไรค้าง
+    # ลบไม่ได้แล้ว (ลบมือไปแล้ว) → ไม่พัง
+    # ----- 3 (ก่อนมอบหมาย): ลบตอนรอตรวจ → ไม่แจ้งใคร
+    n_before = len(ROOM1.sent + ROOM2.sent)
+    await ar.on_new_message(Msg(101, "BD90000000000002"), SRC)
+    await ar.on_deleted(SRC, [101])
+    check("3: deleted while pending → no Discord message", len(ROOM1.sent + ROOM2.sent), n_before)
+
+    # ----- 4: มอบหมายใหม่ → ลบข้อความงานเดิม
+    await ar.on_new_message(Msg(102, "BD90000000000003"), SRC)
+    r1, m1 = await assign("BD90000000000003")
+    other = "2" if r1["assigned_to"] == "1" else "1"
+    r2, m2 = await assign("BD90000000000003", to=other)
+    check("4: reassign → old message deleted, new one kept", (getattr(m1, "deleted", False), getattr(m2, "deleted", False), r2["assigned_to"]), (True, False, other))
+    # ----- 5 + 4: แก้เลข (ข้อความงานเดิมถูกแก้) → Forward → ข้อความงานถูกลบ
+    await ar.on_edited_message(Msg(102, "BD90000000000033"), SRC)
+    check("5: edited → same message edited", (m2.content.count("~~`BD90000000000003`~~ → `BD90000000000033`"), m2.replies), (1, []))
+    await ar.on_edited_message(Msg(102, "ลบเลขออก"), SRC)
+    check("5: number removed → message says so", "ข้อความต้นทางไม่มีเลขนี้แล้ว" in m2.content, True)
+    await ar.on_edited_message(Msg(102, "BD90000000000033"), SRC)
+    await ar.on_new_message(Msg(600, "BD90000000000033", sender="FWD"), D1)
+    check("4: done → task message deleted", (refs()["BD90000000000033"]["status"], getattr(m2, "deleted", False)), ("done", True))
+    # ----- 5: ข้อความงานหาไม่เจอ (ถูกลบมือ) → ส่งใหม่แทน
+    await ar.on_new_message(Msg(103, "BD90000000000004"), SRC)
+    r, m = await assign("BD90000000000004")
+    await m.delete()
+    await ar.on_edited_message(Msg(103, "BD90000000000044"), SRC)
+    r = refs()["BD90000000000044"]
+    ch = {11: ROOM1, 12: ROOM2}[int(r["assigned_channel_id"])]
+    nm = ch._msgs.get(int(r["assigned_message_id"]))
+    check("5: original gone → new task message with correct number", (nm is not None and nm.id != m.id, nm and "~~`BD90000000000004`~~ → `BD90000000000044`" in nm.content), (True, True))
+
+    # ----- 6: แก้เลขหลังทำรายการแล้ว (เคยมอบหมาย) → แท็กคนเดิม, ข้อความใหม่เป็นข้อความงาน
+    await ar.on_new_message(Msg(104, "BD90000000000005"), SRC)
+    r, m = await assign("BD90000000000005")
+    who = r["assigned_to"]
+    await ar.on_new_message(Msg(601, "BD90000000000005", sender="KAI"), D1)
+    check("6 pre: done + message deleted", (refs()["BD90000000000005"]["status"], getattr(m, "deleted", False)), ("done", True))
+    await ar.on_edited_message(Msg(104, "BD90000000000055"), SRC)
+    r = refs()["BD90000000000055"]
+    ch = {11: ROOM1, 12: ROOM2}[int(r["assigned_channel_id"])]
+    nm = ch._msgs.get(int(r["assigned_message_id"] or 0))
+    check("6: edit after done → back to same person, tagged",
+          (r["status"], r["assigned_to"], r["edited_after"], r["done_by"], nm is not None and f"<@{who}>" in nm.content,
+           nm is not None and "เลขถูกแก้หลังทำรายการแล้ว" in nm.content and "~~`BD90000000000005`~~ → `BD90000000000055`" in nm.content),
+          ("assigned", who, "done", "KAI", True, True))
+    await ar.on_new_message(Msg(602, "BD90000000000055", sender="KAI2"), D1)
+    check("6: forward new → done + that message deleted", (refs()["BD90000000000055"]["status"], getattr(nm, "deleted", False)), ("done", True))
+    # 6: เลขใหม่เคย Forward แล้ว → ดำเนินการแล้วเลย ไม่แท็ก
+    await ar.on_new_message(Msg(105, "BD90000000000006"), SRC)
+    await assign("BD90000000000006")
+    await ar.on_new_message(Msg(603, "BD90000000000006"), D1)
+    await ar.on_new_message(Msg(604, "BD90000000000066"), D1)
+    n_before = len(ROOM1.sent + ROOM2.sent)
+    await ar.on_edited_message(Msg(105, "BD90000000000066"), SRC)
+    check("6: new already forwarded → done, no tag", (refs()["BD90000000000066"]["status"], len(ROOM1.sent + ROOM2.sent)), ("done", n_before))
+    # 6: ไม่เคยมอบหมาย → รอตรวจ (เหมือนเดิม) ไม่แท็ก
+    await ar.on_new_message(Msg(106, "BD90000000000007"), SRC)
+    await ar.on_new_message(Msg(605, "BD90000000000007"), D1)
+    await ar.on_edited_message(Msg(106, "BD90000000000077"), SRC)
+    check("6: never assigned → pending, no tag", (refs()["BD90000000000077"]["status"], len(ROOM1.sent + ROOM2.sent)), ("pending", n_before))
+    # 6: ส่งหาคนเดิมไม่ได้ (ออกจากห้อง) → มอบหมายอัตโนมัติให้คนว่างแทน
+    await ar.on_new_message(Msg(107, "BD90000000000008"), SRC)
+    r, m = await assign("BD90000000000008", to="4")
+    await ar.on_new_message(Msg(606, "BD90000000000008"), D1)
+    saved = ar.bot.get_channel; ar.bot.get_channel = lambda cid: None
+    ar.bot.guilds[0].m.pop(4)
+    await ar.on_edited_message(Msg(107, "BD90000000000088"), SRC)
+    ar.bot.get_channel = saved
+    check("6: can't reach old assignee → auto-assign", (refs()["BD90000000000088"]["status"]), ("assign"))
+    await ar.process_assignments()
+    check("6: then sent to someone available", (refs()["BD90000000000088"]["status"], refs()["BD90000000000088"]["assigned_to"] in ("1", "2")), ("assigned", True))
+
+    # ----- 1: แผนก
+    EMP["t1"]["department"] = "AM"; EMP["t2"]["department"] = "OD"; EMP["t3"]["department"] = "FT"; EMP["t5"]["department"] = "AM"
+    try:
+        check("1: parse_depts", [sorted(A.parse_depts(v)) for v in (None, "", "[]", "x", '["AM"," od ",""]', ["FT"])], [[], [], [], [], ["am", "od"], ["ft"]])
+        db.tables["adjust_groups"] = [{"web": "Jun88", "chat_id": "-1001234567890", "name": "src", "active": True, "kind": "source"},
+                                      {"web": "Jun88", "chat_id": "-1008880000001", "name": "dst", "active": True, "kind": "dest"}]
+        db.tables["settings"] = [{"key": "adjust_depts", "value": '["OD"]'}]
+        await ar.load_config()
+        check("1: only OD people", (ar.depts, ar.duty_people("Jun88"), sorted(ar.duty_people("Jun88", all_depts=True))), ({"od"}, ["2"], ["1", "2", "3", "5"]))
+        await ar.on_new_message(Msg(110, "BD91000000000001"), SRC)
+        ar._rr_last.clear(); ar._rr_last["2"] = 1e12              # ถึง BEE เพิ่งได้งาน ก็ยังได้ (เพราะเหลือแค่ OD)
+        r, m = await assign("BD91000000000001")
+        check("1: auto-assign only to OD", r["assigned_to"], "2")
+        db.tables["settings"] = [{"key": "adjust_depts", "value": '["PGM"]'}]
+        await ar.load_config()
+        await ar.on_new_message(Msg(111, "BD91000000000002"), SRC)
+        db.from_("adjust_refs").update({"status": "assign", "assign_to": None}).eq("ref", "BD91000000000002").execute()
+        await ar.process_assignments()
+        r = refs()["BD91000000000002"]
+        check("1: nobody in dept → waiting with clear note", (r["status"], r["assign_note"]), ("waiting", "คนที่ดูแลเว็บ Jun88 ในกะนี้ ไม่ได้อยู่แผนกที่รับงานปรับยอด"))
+        r, m = await assign("BD91000000000002", to="1")
+        check("1: manual pick ignores dept", r["assigned_to"], "1")
+        db.tables["settings"] = []
+        await ar.load_config()
+        check("1: cleared → all depts", (ar.depts, sorted(ar.duty_people("Jun88"))), (set(), ["1", "2", "3", "5"]))
+    finally:
+        for e in EMP.values():
+            e.pop("department", None)
+
+
+asyncio.run(scenario_discord())
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)
