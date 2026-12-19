@@ -157,6 +157,16 @@ def shift_end_near(shift: dict, now: datetime, before_min: int = 10) -> datetime
     return None
 
 
+NO_WRONG = {"wrong_web": None, "wrong_by": None, "wrong_link": None, "wrong_at": None}
+
+
+def same_web(a, b) -> bool:
+    """กลุ่มปลายทางเป็นของเว็บเดียวกับเลขไหม (ไม่รู้เว็บของเลข = ถือว่าใช่ ไม่ตัดสินแทน)"""
+    if not a or not b:
+        return True
+    return str(a).strip().lower() == str(b).strip().lower()
+
+
 def peer_id(raw: str, core: str) -> int | str:
     """chat id ที่ใช้เรียก Telegram — กรอกมาแบบ -100… / -… ใช้ตามนั้น · กรอกเลขล้วน = supergroup (-100 + เลข)"""
     s = str(raw or "").strip()
@@ -476,11 +486,20 @@ class AdjustRefs:
         except Exception as e:
             logger.warning(f"[ADJUST] เช็คกลุ่มปลายทางไม่ได้: {e}")
             return
-        first: dict[str, dict] = {}
+        by_ref: dict[str, list[dict]] = {}
         for d in res.data or []:
-            first.setdefault(d["ref"], d)
-        for ref, d in first.items():
-            await self._mark_done(ref, d)
+            by_ref.setdefault(d["ref"], []).append(d)
+        webs = await self._ref_webs(list(by_ref))
+        for ref, ds in by_ref.items():
+            ok = [d for d in ds if same_web(d.get("web"), webs.get(ref))]
+            await self._mark_done(ref, (ok or ds)[0])  # มีส่งถูกกลุ่ม → ดำเนินการแล้ว · มีแต่ผิดกลุ่ม → จดว่าส่งผิดกลุ่ม
+
+    async def _ref_webs(self, refs: list[str]) -> dict[str, str]:
+        try:
+            res = await self._db(lambda: self.db.from_(REFS_TABLE).select("ref, web").in_("ref", refs).execute())
+            return {r["ref"]: r.get("web") for r in res.data or []}
+        except Exception:
+            return {}
 
     async def _mark_done(self, ref: str, seen: dict) -> int:
         try:
@@ -492,19 +511,29 @@ class AdjustRefs:
         if not rows or rows[0].get("status") == "done":
             return 0                                   # ยังไม่เคยเห็นในกลุ่มต้นทาง (จะจับคู่ตอนเห็น) / ดำเนินการแล้ว
         row = rows[0]
+        if not same_web(seen.get("web"), row.get("web")):
+            await self._mark_wrong(row, seen)          # Forward ไปกลุ่มของเว็บอื่น → ยังไม่นับว่าดำเนินการ
+            return 0
         patch = {"status": "done", "done_at": seen.get("seen_at") or datetime.now(timezone.utc).isoformat(),
                  "done_by": seen.get("sender_name"), "done_link": seen.get("msg_link"),
                  "done_chat_id": seen.get("chat_id"), "done_message_id": seen.get("message_id"),
-                 "done_web": seen.get("web"), "assign_note": None}
+                 "done_web": seen.get("web"), "assign_note": None, **NO_WRONG}
         if not await self._patch(row["id"], patch):
             return 0
         self._wait_tried.pop(row["id"], None)
-        wrong = seen.get("web") and row.get("web") and str(seen["web"]).lower() != str(row["web"]).lower()
-        logger.info(f"[ADJUST] ✅ {ref} ดำเนินการแล้ว (Forward โดย {seen.get('sender_name') or '?'})"
-                    + (f" ⚠️ ไปกลุ่มปลายทางของ {seen['web']} แต่เลขเป็นของ {row['web']}" if wrong else ""))
+        logger.info(f"[ADJUST] ✅ {ref} ดำเนินการแล้ว (Forward โดย {seen.get('sender_name') or '?'})")
         if row.get("status") == "assigned":
             await self._react_done(row)
         return 1
+
+    async def _mark_wrong(self, row: dict, seen: dict) -> None:
+        """จดว่าเลขนี้ถูก Forward ไปกลุ่มปลายทางของเว็บอื่น (สถานะเดิมไม่เปลี่ยน — ยังต้องส่งให้ถูกกลุ่ม)"""
+        if row.get("wrong_link") and row.get("wrong_link") == seen.get("msg_link"):
+            return
+        patch = {"wrong_web": seen.get("web"), "wrong_by": seen.get("sender_name"), "wrong_link": seen.get("msg_link"),
+                 "wrong_at": seen.get("seen_at") or datetime.now(timezone.utc).isoformat()}
+        if await self._patch(row["id"], patch):
+            logger.info(f"[ADJUST] ⚠️ {row['ref']} ส่งผิดกลุ่ม: เลขของ {row.get('web')} แต่ Forward ไปกลุ่มของ {seen.get('web')} — ยังไม่นับว่าดำเนินการ")
 
     async def _react_done(self, row: dict) -> None:
         try:
@@ -542,12 +571,23 @@ class AdjustRefs:
             except Exception:
                 continue
             row = (r.data or [None])[0]
-            if not row or row.get("status") != "done":
+            if not row:
+                continue
+            left = rest.data or []
+            if row.get("wrong_link") and any(d.get("msg_link") == row["wrong_link"] for d in seen):
+                bad = [d for d in left if not same_web(d.get("web"), row.get("web"))]
+                if bad:                                # ยังมีอีกข้อความที่ส่งผิดกลุ่ม → ชี้ไปอันนั้น
+                    await self._patch(row["id"], {"wrong_web": bad[0].get("web"), "wrong_by": bad[0].get("sender_name"),
+                                                  "wrong_link": bad[0].get("msg_link"), "wrong_at": bad[0].get("seen_at")})
+                else:                                  # ลบข้อความที่ส่งผิดกลุ่มแล้ว → เอาคำเตือนออก
+                    await self._patch(row["id"], NO_WRONG)
+                continue
+            if row.get("status") != "done":
                 continue
             gone_here = any(str(d["chat_id"]) == str(row.get("done_chat_id")) and int(d["message_id"]) == int(row.get("done_message_id") or 0) for d in seen)
             if not gone_here:
                 continue
-            other = (rest.data or [None])[0]
+            other = next((d for d in left if same_web(d.get("web"), row.get("web"))), None)
             if other:                                  # ยังมีอีกข้อความในกลุ่มปลายทาง → ชี้ไปอันนั้นแทน
                 await self._patch(row["id"], {"done_by": other.get("sender_name"), "done_link": other.get("msg_link"),
                                               "done_chat_id": other.get("chat_id"), "done_message_id": other.get("message_id"),
