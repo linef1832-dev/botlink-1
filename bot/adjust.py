@@ -439,12 +439,19 @@ class AdjustRefs:
                     patch["assign_note"] = f"ข้อความถูกแก้เป็น {new_ref} ซึ่งมีในรายการอื่นแล้ว"
             except Exception:
                 pass
+        final_ref = patch.get("ref", row["ref"])
+        if row.get("status") == "done" and final_ref != row["ref"]:
+            # แก้เลขหลังดำเนินการแล้ว: เลขใหม่ยังไม่เคย Forward ไปกลุ่มที่ถูก → กลับเป็นรอตรวจ
+            # (done_* เดิมเก็บไว้ให้ K36 บอกว่าเลขเดิม Forward ไปแล้ว · ถ้าเลขใหม่เคย Forward แล้ว ด้านล่างจะกลับเป็น done เอง)
+            patch.update(status="pending", edited_after="done", assign_note=None)
         if not await self._patch(row["id"], patch):
             return
         old = row["ref"]
         logger.info(f"[ADJUST] ✏️ {row.get('web')} {old} → {new_ref or '(ไม่มีเลขแล้ว)'} (สถานะเดิม {row.get('status')})")
         if row.get("status") == "assigned":
             await self._notify_edit_after_assign(row, new_ref)
+        if final_ref != row["ref"]:                    # เลขใหม่เคยถูก Forward ไว้แล้ว → ดำเนินการแล้ว / ส่งผิดกลุ่ม
+            await self._apply_dest_seen([final_ref])
 
     async def on_deleted(self, raw_chat_id, msg_ids: list[int]) -> None:
         ids = [int(i) for i in (msg_ids or []) if i]
