@@ -2287,6 +2287,7 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
 # เวลาข้อความ Telegram ล่าสุดที่บอทเห็น (เก็บใน settings) → หลังรีสตาร์ทรู้ว่าต้องเก็บตกตั้งแต่เมื่อไหร่
 TG_LAST_SEEN_KEY = "botlink_tg_last_seen"
 STALE_BREAK_HOURS = 12            # ตอนรีสตาร์ท: พักที่ยังไม่ปิดนานกว่านี้ = ค้างผิดปกติ ไม่นับว่ายังพัก
+REPLAY_MAX_PER_GROUP = 3000       # เก็บตกอ่านได้สูงสุดกี่ข้อความต่อกลุ่ม (นับจากล่าสุดย้อนไป)
 REPLAY_MAX_MINUTES = 180          # เก็บตกย้อนหลังได้ไม่เกินกี่นาที (บอทปิดนานกว่านี้ = ถือว่าตกไปแล้ว)
 REPLAY_DEFAULT_MINUTES = 120      # ไม่รู้ว่าปิดตั้งแต่เมื่อไหร่ (ครั้งแรก) → ย้อนดูเท่านี้ (ปลอดภัย เพราะเช็คกับฐานข้อมูลก่อนทำซ้ำ)
 _tg_last_seen: datetime | None = None
@@ -2354,6 +2355,7 @@ async def replay_missed_telegram(client) -> None:
                     continue
             return None
         dialogs_loaded = False
+        truncated: list[str] = []
         for chat_id, group in list(GROUPS_BY_CHAT.items()):
             if chat_id in SHIFT_CHAT_IDS:
                 continue
@@ -2371,9 +2373,18 @@ async def replay_missed_telegram(client) -> None:
                 continue
             try:
                 n0 = len(msgs)
-                async for m in client.iter_messages(entity, offset_date=since, reverse=True, limit=300):
-                    if m.date and m.date > since and (m.text or ""):
+                # อ่านจาก "ใหม่ → เก่า" จนถึงเวลาเริ่ม · เกินเพดาน = ตัดฝั่งเก่าทิ้ง (ข้อความล่าสุดสำคัญสุด เช่น กลับที่นั่ง)
+                # (เดิมอ่านเก่า → ใหม่ limit 300 → ย้อนไกลแล้วข้อความล่าสุดหาย: 20/12 THEE/BRANT/GARETH/TEEMEE)
+                seen_n, hit_since = 0, False
+                async for m in client.iter_messages(entity, limit=REPLAY_MAX_PER_GROUP):
+                    seen_n += 1
+                    if m.date and m.date <= since:
+                        hit_since = True
+                        break
+                    if m.date and (m.text or ""):
                         msgs.append((m.date, chat_id, group["name"], m.text))
+                if seen_n >= REPLAY_MAX_PER_GROUP and not hit_since:
+                    truncated.append(group.get("name") or chat_id)
                 logger.info(f"[REPLAY] {group.get('name')}: {len(msgs) - n0} ข้อความหลัง {since.astimezone(TH_TZ):%H:%M:%S}")
             except Exception as e:
                 logger.warning(f"[REPLAY] อ่านข้อความกลุ่ม {group.get('name')} ไม่ได้: {e}")
@@ -2394,7 +2405,9 @@ async def replay_missed_telegram(client) -> None:
         # รายงานในห้องสถานะบอท (ดูได้โดยไม่ต้องเปิด Railway)
         try:
             await discord_bot.send_status(f"🔁 เก็บตกข้อความระหว่างรีสตาร์ท ตั้งแต่ {since.astimezone(TH_TZ):%H:%M}: อ่าน {len(msgs)} · ทำต่อ {done}"
-                                          + ("\n" + "\n".join(replayed[:10]) if replayed else ""))
+                                          + ("\n" + "\n".join(replayed[:10]) if replayed else "")
+                                          + (f"\n⚠️ ข้อความเกิน {REPLAY_MAX_PER_GROUP} ต่อกลุ่ม อ่านเฉพาะล่าสุด: {', '.join(truncated)}"
+                                             if truncated else ""))
         except Exception:
             pass
     # ตั้งจุดเริ่มใหม่เป็น "ตอนนี้" เสมอ (ไม่ให้รีสตาร์ทรอบหน้าย้อนไปซ้ำ)

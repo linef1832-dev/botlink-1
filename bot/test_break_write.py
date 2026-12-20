@@ -201,5 +201,81 @@ async def flow():
 
 
 asyncio.run(flow())
+
+
+# ---------------- เก็บตกหลังรีสตาร์ท: อ่านใหม่ → เก่า ไม่ทิ้งข้อความล่าสุด ----------------
+from datetime import datetime, timezone  # noqa: E402
+
+
+class Msg:
+    def __init__(self, i, dt):
+        self.id, self.date, self.text = i, dt, f"m{i}"
+
+
+class TG:
+    def __init__(self, msgs):
+        self.msgs = msgs                 # เก่า → ใหม่
+
+    async def get_input_entity(self, cand):
+        return "ENT"
+
+    async def get_dialogs(self, limit=0):
+        return []
+
+    async def iter_messages(self, entity, limit=None, **kw):
+        for m in list(reversed(self.msgs))[:limit]:   # Telethon ปกติ = ใหม่ → เก่า
+            yield m
+
+
+async def replay_case(n_msgs, minutes_back):
+    global status_msgs
+    status_msgs = []
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(minutes=minutes_back)
+    db = DB()
+    db.tables["settings"] = [{"key": M.TG_LAST_SEEN_KEY, "value": since.isoformat()}]
+    M.supabase = db
+    M.OUT_INFO.clear()
+    M.GROUPS_BY_CHAT.clear()
+    M.GROUPS_BY_CHAT["1001"] = {"name": "กลุ่มเช็คอิน"}
+    M.SHIFT_CHAT_IDS.discard("1001")
+    # ข้อความเรียงทุก 1 วิ จบที่ "ตอนนี้" · 5 ข้อความแรกเก่ากว่า since
+    msgs = [Msg(i, now - timedelta(seconds=n_msgs - i)) for i in range(n_msgs)]
+    got = []
+
+    async def fake_handle(chat_id, gname, text, replay=False, msg_dt=None):
+        got.append((msg_dt, text))
+        return False
+    orig = M.handle_group_text
+    M.handle_group_text = fake_handle
+    try:
+        await M.replay_missed_telegram(TG(msgs))
+    finally:
+        M.handle_group_text = orig
+    return got, msgs, since
+
+
+async def replay_flow():
+    # ช่วงสั้น: ได้ทุกข้อความหลัง since เรียงเก่า → ใหม่ หยุดที่ since
+    got, msgs, since = await replay_case(400, 3)       # 400 ข้อความ ย้อน 3 นาที (180 วิ)
+    want = [m for m in msgs if m.date > since]
+    check("replay all after since", len(got), len(want))
+    check("replay ascending", [g[0] for g in got] == sorted(g[0] for g in got), True)
+    check("replay includes newest", got[-1][1], msgs[-1].text)
+    check("replay no truncation note", any("อ่านเฉพาะล่าสุด" in x for x in status_msgs), False)
+    # เกินเพดาน: ต้องได้ข้อความล่าสุด ไม่ใช่เก่าสุด + แจ้งเตือน
+    old_cap = M.REPLAY_MAX_PER_GROUP
+    M.REPLAY_MAX_PER_GROUP = 300
+    try:
+        got, msgs, since = await replay_case(1000, 60)  # 1000 ข้อความใน 16 นาที > เพดาน 300
+    finally:
+        M.REPLAY_MAX_PER_GROUP = old_cap
+    check("cap keeps newest", got[-1][1], msgs[-1].text)
+    check("cap size", len(got), 300)
+    check("cap note", any("อ่านเฉพาะล่าสุด" in x and "กลุ่มเช็คอิน" in x for x in status_msgs), True)
+
+
+asyncio.run(replay_flow())
+
 print(f"{passed} pass / {failed} fail")
 sys.exit(1 if failed else 0)
