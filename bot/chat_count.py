@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import difflib
+import io
 import json
 import logging
 import re
@@ -37,6 +38,8 @@ SETTINGS_TABLE = "chatcount_settings"
 SCHEDULES_TABLE = "chatcount_schedules"
 ROUNDS_TABLE = "chatcount_rounds"
 ANSWERS_TABLE = "chatcount_answers"
+# ส่ง Telegram ไม่ได้เพราะยังไม่มีปลายทาง/ยังไม่เชื่อมต่อ → ส่งข้อความแทนก็ไม่ได้เหมือนกัน ไม่ต้องลองซ้ำ
+_NO_TARGET_ERRORS = ("Telegram ยังไม่เชื่อมต่อ", "ยังไม่ได้เลือกกลุ่ม Telegram", "บัญชี Telegram นี้ไม่ได้อยู่ในกลุ่ม")
 
 SYNC_INTERVAL = 15            # วินาที
 FIRE_WINDOW = 10 * 60         # ถ้าบอทเพิ่งรีสตาร์ท ยังยิงรอบที่เลยเวลามาไม่เกิน 10 นาทีให้
@@ -309,6 +312,18 @@ def evaluate_round(rnd: dict, answers: list[dict]) -> dict:
     return {"values": values, "conflicts": conflicts, "missing": missing, "complete": complete}
 
 
+def report_answers(rnd: dict, ev: dict, force: bool) -> list[tuple[str, dict | None]]:
+    """[(เว็บ, คำตอบที่ใช้ หรือ None ถ้ายังไม่ตอบ)] ตามลำดับเว็บ — ใช้ร่วมกันทั้งข้อความและรูป"""
+    out = []
+    for web in rnd.get("expected_webs") or []:
+        a = ev["values"].get(web)
+        if a is None and force and web in ev["conflicts"]:
+            # ส่งเท่าที่มีทั้งที่ยังตอบซ้อน → ใช้คำตอบล่าสุด
+            a = max(ev["conflicts"][web], key=lambda x: str(x.get("created_at") or ""))
+        out.append((web, a))
+    return out
+
+
 def build_report(rnd: dict, ev: dict, force: bool, emojis: dict | None = None) -> str:
     emojis = emojis or {}
     expected = list(rnd.get("expected_webs") or [])
@@ -319,11 +334,7 @@ def build_report(rnd: dict, ev: dict, force: bool, emojis: dict | None = None) -
     total = 0
     answered = 0
     still_missing: list[str] = []
-    for web in expected:
-        a = ev["values"].get(web)
-        if a is None and force and web in ev["conflicts"]:
-            # ส่งเท่าที่มีทั้งที่ยังตอบซ้อน → ใช้คำตอบล่าสุด
-            a = max(ev["conflicts"][web], key=lambda x: str(x.get("created_at") or ""))
+    for web, a in report_answers(rnd, ev, force):
         if a is not None:
             cnt = int(a.get("count") or 0)
             total += cnt
@@ -350,6 +361,27 @@ def build_report(rnd: dict, ev: dict, force: bool, emojis: dict | None = None) -
         "ทั้งหมด": len(expected),
         "ยังไม่ตอบ": ", ".join(still_missing) or "-",
     }).strip()
+
+
+def build_report_image(rnd: dict, ev: dict, force: bool, emojis: dict | None = None) -> bytes:
+    """รูปสรุป (JPEG) — ตัวเลขชุดเดียวกับ build_report"""
+    from chat_image import render_report_image   # import ตอนใช้: Pillow มีปัญหา → ล้มแค่รูป ข้อความยังส่งได้
+    items = [(web, None if a is None else int(a.get("count") or 0)) for web, a in report_answers(rnd, ev, force)]
+    return render_report_image(
+        rnd.get("label") or rnd.get("round_time") or "",
+        thai_time(rnd.get("round_time")),
+        thai_date(rnd["round_date"]),
+        items,
+        emojis,
+    )
+
+
+SEND_MODES = ("image", "image_text", "text")      # รูป / รูป+ข้อความ / ข้อความ (ตั้งในหน้าแก้ไขรอบเวลา K36)
+CAPTION_MAX = 1024                                # Telegram จำกัดข้อความใต้รูป
+
+
+def normalize_send_mode(v) -> str:
+    return v if v in SEND_MODES else "image"
 
 
 def build_ask(rnd: dict) -> str:
@@ -659,7 +691,7 @@ class ChatCount:
 
     def round_from_schedule(self, s: dict, round_date: str, trigger: str) -> dict:
         all_webs = list(self.web_names)            # รายการเว็บจากตั้งค่าระบบ K36 (ตัวเดียวกับที่ใช้รับคำตอบ)
-        return {
+        row = {
             "schedule_id": int(s["id"]),
             "trigger": trigger,
             "label": s.get("name") or f"รอบ {s.get('time')}",
@@ -673,6 +705,9 @@ class ChatCount:
             "line_template": s.get("line_template"),
             "missing_template": s.get("missing_template"),
         }
+        if "send_mode" in s:                       # มีคอลัมน์แล้วเท่านั้น (ก่อนรัน sql/chatcount_send_mode.sql ใส่ไม่ได้)
+            row["send_mode"] = normalize_send_mode(s.get("send_mode"))
+        return row
 
     # ---------------- ส่งคำถามเข้าห้อง ----------------
     async def _post_round(self, r: dict) -> None:
@@ -889,8 +924,9 @@ class ChatCount:
                 if not ev["complete"] and not force:
                     return
 
-                text = build_report(rnd, ev, force, web_emoji_map(self.color_webs or self.webs))
-                ok, err = await self._send_telegram(rnd.get("telegram_chat_id"), text)
+                emojis = web_emoji_map(self.color_webs or self.webs)
+                text = build_report(rnd, ev, force, emojis)
+                ok, err = await self._send_report(rid, rnd, ev, force, emojis, text)
                 if not ok:
                     if rnd.get("send_error") != err:
                         await self._update_round(rid, {"send_error": err, "report_text": text})
@@ -950,7 +986,35 @@ class ChatCount:
     async def _delete_many(self, ch, ids: list[int]) -> int:
         return await delete_messages_safely(ch, ids)
 
-    async def _send_telegram(self, chat_id, text: str) -> tuple[bool, str]:
+    async def _send_report(self, rid, rnd, ev, force, emojis, text) -> tuple[bool, str]:
+        """ส่งตาม send_mode ของรอบ · วาดหรือส่งรูปไม่ได้ → ส่งข้อความแบบเดิมแทน (กันรอบหาย)"""
+        chat_id = rnd.get("telegram_chat_id")
+        mode = normalize_send_mode(rnd.get("send_mode"))
+        if mode == "text":
+            return await self._send_telegram(chat_id, text)
+        try:
+            t0 = time_module.monotonic()
+            img = await asyncio.to_thread(build_report_image, rnd, ev, force, emojis)   # วาดเบื้องหลัง ไม่บล็อกบอท
+            logger.info(f"[CHATCOUNT] รอบ #{rid} วาดรูปสรุป {len(img) // 1024}KB ใช้ {time_module.monotonic() - t0:.2f} วิ")
+        except Exception as e:
+            logger.error(f"[CHATCOUNT] รอบ #{rid} วาดรูปไม่ได้ → ส่งเป็นข้อความแทน: {type(e).__name__}: {e}")
+            return await self._send_telegram(chat_id, text)
+        with_text = mode == "image_text"
+        caption = text if with_text and len(text) <= CAPTION_MAX else None
+        ok, err = await self._send_telegram(chat_id, text, image=img, caption=caption)
+        if ok and with_text and caption is None:
+            # ข้อความยาวเกินใต้รูป → ส่งตามเป็นข้อความแยก (รูปส่งไปแล้ว ไม่ส่งรูปซ้ำ)
+            ok2, err2 = await self._send_telegram(chat_id, text)
+            if not ok2:
+                logger.warning(f"[CHATCOUNT] รอบ #{rid} ส่งรูปแล้ว แต่ส่งข้อความตามไม่ได้: {err2}")
+            return True, ""
+        if ok or err.startswith(_NO_TARGET_ERRORS):
+            return ok, err
+        logger.error(f"[CHATCOUNT] รอบ #{rid} ส่งรูปไม่ได้ → ส่งเป็นข้อความแทน: {err}")
+        return await self._send_telegram(chat_id, text)
+
+    async def _send_telegram(self, chat_id, text: str, image: bytes | None = None,
+                             caption: str | None = None) -> tuple[bool, str]:
         client = self.get_tg_client()
         if client is None:
             return False, "Telegram ยังไม่เชื่อมต่อ (บอทจะลองส่งใหม่เอง)"
@@ -968,7 +1032,13 @@ class ChatCount:
                 entity = self._tg_cache.get(target)
             if entity is None:
                 return False, f"บัญชี Telegram นี้ไม่ได้อยู่ในกลุ่ม {chat_id}"
-            await client.send_message(entity, text, parse_mode=None, link_preview=False)
+            if image is not None:
+                f = io.BytesIO(image)
+                f.name = "chatcount.jpg"                 # Telethon ดูชนิดไฟล์จากชื่อ → ส่งเป็นรูป
+                await client.send_file(entity, f, force_document=False, caption=caption or None,
+                                       parse_mode=None)
+            else:
+                await client.send_message(entity, text, parse_mode=None, link_preview=False)
             return True, ""
         except Exception as e:
             self._tg_cache.pop(target, None)
