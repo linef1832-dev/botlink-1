@@ -205,5 +205,87 @@ check("column image_text", c.round_from_schedule(dict(sch, send_mode="image_text
       "image_text")
 check("column null → image", c.round_from_schedule(dict(sch, send_mode=None), "2026-12-20", "auto")["send_mode"], "image")
 
+
+# ---------------- รูปตัวอย่างในหน้าแก้ไข (live preview) ----------------
+from datetime import date  # noqa: E402
+pv = CC.build_preview_images(WEBS + ["AB99"], dict(EMO, AB99="🟢"), date(2026, 12, 20))
+check("preview modes", sorted(pv), ["full", "partial"])
+for m, b in pv.items():
+    im = Image.open(io.BytesIO(b))
+    check(f"preview {m} width", im.width, CC.PREVIEW_WIDTH)
+    check(f"preview {m} small", len(b) < 200 * 1024, True)
+check("preview full != partial", pv["full"] != pv["partial"], True)
+
+
+class FakeQ:
+    def __init__(self, db, t):
+        self.db, self.t = db, t
+
+    def upsert(self, rows, on_conflict=None):
+        self.db.upserts.append((self.t, rows, on_conflict))
+        return self
+
+    def execute(self):
+        if self.db.fail:
+            raise RuntimeError("relation chatcount_preview does not exist")
+        return None
+
+
+class FakeDB:
+    def __init__(self, fail=False):
+        self.upserts, self.fail = [], fail
+
+    def from_(self, t):
+        return FakeQ(self, t)
+
+
+async def _db(fn):
+    return fn()
+
+
+def make_pv(db):
+    c = object.__new__(CC.ChatCount)
+    c.db, c._db = db, _db
+    c.web_names, c.webs, c.color_webs = list(WEBS), [], [{"name": w, "emoji": e} for w, e in EMO.items()]
+    c._preview_sig, c._preview_task, c._preview_retry_at = None, None, 0.0
+    return c
+
+
+async def _pv_flow():
+    db = FakeDB()
+    c = make_pv(db)
+    c._maybe_preview()
+    await c._preview_task
+    check("preview upsert table", db.upserts[0][0], "chatcount_preview")
+    check("preview upsert 2 rows", sorted(r["mode"] for r in db.upserts[0][1]), ["full", "partial"])
+    check("preview data url", db.upserts[0][1][0]["image"].startswith("data:image/jpeg;base64,"), True)
+    check("preview on_conflict", db.upserts[0][2], "mode")
+    c._maybe_preview()                                   # ไม่มีอะไรเปลี่ยน → ไม่วาดซ้ำ
+    check("preview no change → no task", c._preview_task.done() and len(db.upserts) == 1, True)
+    c.web_names = WEBS + ["AB99"]                        # เพิ่มเว็บ → วาดใหม่
+    c._maybe_preview()
+    await c._preview_task
+    check("preview new web → redraw", len(db.upserts), 2)
+    c.color_webs = [{"name": "Jun88", "emoji": "🟢"}]   # เปลี่ยนสี → วาดใหม่
+    c._maybe_preview()
+    await c._preview_task
+    check("preview color change → redraw", len(db.upserts), 3)
+    # ตารางยังไม่มี → ไม่ล้ม · รอ 10 นาทีค่อยลองใหม่
+    bad = make_pv(FakeDB(fail=True))
+    bad._maybe_preview()
+    await bad._preview_task
+    check("preview fail keeps sig None", bad._preview_sig, None)
+    check("preview fail backoff", bad._preview_retry_at > 0, True)
+    t = bad._preview_task
+    bad._maybe_preview()
+    check("preview backoff → no new task", bad._preview_task is t, True)
+    empty = make_pv(FakeDB())
+    empty.web_names = []
+    empty._maybe_preview()
+    check("preview no webs → skip", empty._preview_task, None)
+
+
+asyncio.run(_pv_flow())
+
 print(f"{passed} pass / {failed} fail")
 sys.exit(1 if failed else 0)
