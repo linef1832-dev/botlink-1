@@ -101,6 +101,42 @@ def _fit(d, text, path, size, max_w):
     return f
 
 
+def _fit_text(d, text, path, size, max_w, min_size=20):
+    """ย่อฟอนต์ถึง min_size แล้วยังยาวเกิน → ตัดท้ายใส่ … (ใช้กับชื่อ ห้ามใช้กับตัวเลข)"""
+    while True:
+        f = _font(path, size)
+        if _tw(d, text, f) <= max_w or size <= min_size:
+            break
+        size -= 2
+    base = text
+    while _tw(d, text, f) > max_w and len(base) > 1:
+        base = base[:-1]
+        text = base.rstrip() + "…"
+    return f, text
+
+
+_glyph_cache: dict = {}
+
+
+def _has_glyph(ch: str) -> bool:
+    """ฟอนต์ไทยไม่มีตัวนี้ (เช่น emoji) → วาดออกมาเป็นกล่องสี่เหลี่ยม ต้องตัดทิ้ง"""
+    if ch not in _glyph_cache:
+        def ink(c: str) -> bytes:
+            im = Image.new("L", (80, 80), 0)
+            ImageDraw.Draw(im).text((20, 10), c, font=_font(_BOLD, 20), fill=255)
+            return im.tobytes()
+        if "\uffff" not in _glyph_cache:
+            _glyph_cache["\uffff"] = ink("\uffff")     # รูปกล่องของตัวที่ฟอนต์ไม่มี
+        _glyph_cache[ch] = ch.isspace() or ink(ch) != _glyph_cache["\uffff"]
+    return _glyph_cache[ch]
+
+
+def clean_text(text) -> str:
+    """ข้อความจากข้อมูล (ชื่อเว็บ/ชื่อรอบ/วันที่/เวลา): ตัดตัวที่ฟอนต์ไม่มี + ตัวควบคุม + ช่องว่างซ้อน"""
+    t = "".join(ch for ch in str(text or "") if ch.isprintable() and _has_glyph(ch))
+    return " ".join(t.split())
+
+
 def _background(rows: int) -> Image.Image:
     bg = Image.open(_BG).convert("RGB")
     if bg.width != BG_W:
@@ -170,6 +206,7 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
                         items: list[tuple[str, int | None]], emojis: dict | None = None) -> bytes:
     _check_thai_layout()
     emojis = emojis or {}
+    round_label, time_text, date_text = clean_text(round_label), clean_text(time_text), clean_text(date_text)
     n = len(items)
     rows = max(1, (n + 1) // 2)
     bg = _background(rows)
@@ -191,9 +228,14 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
     while True:                                   # ชื่อกะยาว → ย่อหัวข้อ ไม่ให้ทับไอคอน
         f_title = _font(_BOLD, size)
         w1, w2 = _tw(d, TITLE, f_title), _tw(d, t2, f_title)
-        if w1 + w2 <= 2 * TITLE_HALF_W * S or size <= 40:
+        if w1 + w2 <= 2 * TITLE_HALF_W * S or size <= 48:
             break
         size -= 2
+    base = t2
+    while w1 + w2 > 2 * TITLE_HALF_W * S and len(base) > 2:   # ย่อสุดแล้วยังยาว → ตัดชื่อกะใส่ …
+        base = base[:-1]
+        t2 = base.rstrip() + "…"
+        w2 = _tw(d, t2, f_title)
     x0, ty = (W * S - w1 - w2) / 2, 76 * S
     sd.text((x0, ty + 6 * S), TITLE + t2, font=f_title, fill=(0, 0, 0, 200), anchor="lm")
     glow.text((x0, ty), TITLE, font=f_title, fill=(60, 140, 255, 150), anchor="lm")
@@ -213,7 +255,8 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
         if rnd_text:
             out.append([(m.group(1), f_lbl_t, WHITE_GRAD), (m.group(2), f_val_t, GOLD_GRAD)] if m
                        else [(rnd_text, f_val_t, WHITE_GRAD)])
-        out.append([("เวลา ", f_lbl_t, WHITE_GRAD), (f"{time_text} น.", f_val_t, GOLD_GRAD)])
+        if time_text:
+            out.append([("เวลา ", f_lbl_t, WHITE_GRAD), (f"{time_text} น.", f_val_t, GOLD_GRAD)])
         pad_, gap_ = 30 * S * k, 22 * S * k
         ws = [sum(_tw(d, t, f) for t, f, _ in parts) + 2 * pad_ for parts in out]
         return out, ws, pad_, gap_, sum(ws) + gap_ * (len(out) - 1)
@@ -272,7 +315,7 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
         th = rh - 18 * S
         tag = _slice3(_asset(os.path.join(_ASSETS, "badges", f"{badge}.png")), tag_w * S, th)
         layer.alpha_composite(tag, (int(tx0), int(ty0)))
-        f_web = _fit(d, web, _BOLD, 42, (tag_w - 44) * S)
+        f_web, web = _fit_text(d, clean_text(web) or "-", _BOLD, 42, (tag_w - 44) * S, min_size=22)
         tcx, tcy = tx0 + tag_w * S / 2, ty0 + th / 2
         d.text((tcx, tcy), web, font=f_web, fill=fg, anchor="mm",
                stroke_width=2 * S if fg != INK else 0, stroke_fill=(0, 0, 0, 90))
