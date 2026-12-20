@@ -75,7 +75,9 @@ check("30 webs taller", Image.open(io.BytesIO(big)).height > 1024, True)
 
 # ขอบกรณี: 0 เว็บ, 1 เว็บ, ชื่อยาว, เลขใหญ่, สีไม่รู้จัก, ชื่อรอบคำเดียว/ว่าง, ไม่มีวันที่
 for label, items in [("", []), ("รอบพิเศษ", [("A", 1)]),
-                     ("กะเช้า รอบที่ 2", [("VERYLONGWEBNAME999", 123456789), ("x", None)])]:
+                     ("กะเช้า รอบที่ 2", [("VERYLONGWEBNAME999", 123456789), ("x", None)]),
+                     ("กะดึก รอบที่ 2 (สำเนา)", [("A", 1)]),
+                     ("กะดึกพิเศษช่วงเทศกาลปีใหม่ รอบทดสอบระบบส่งรูปภาพใหม่ทั้งหมดครั้งที่ 12", [("A", 1)])]:
     try:
         b = CI.render_report_image(label, "09.00", "", items, {"A": "🟪", "x": None})
         check(f"edge render {label!r}", Image.open(io.BytesIO(b)).format, "JPEG")

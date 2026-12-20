@@ -36,6 +36,10 @@ ROW_H, ROW_GAP = 100, 12
 PANEL_PAD_Y = 26
 COL_GAP = 30
 
+# พื้นที่ว่างกลางหัวรูป (วัดจากพื้นหลัง: ไอคอนหูฟังซ้าย / ฟองแชทขวา) — ข้อความยาวกว่านี้ → ย่อฟอนต์ลง
+TITLE_HALF_W = 440      # หัวข้อ: กว้างได้ ±440px จากกึ่งกลาง
+PILLS_HALF_W = 410      # แถวป้าย วันที่|รอบ|เวลา: ±410px (ไอคอนแชทเหลืองซ้ายล่างกินเข้ามามากกว่า)
+
 TITLE = "ตรวจสอบจำนวนแชท"
 LINE_LABEL = "ไลน์หลัก"
 
@@ -182,9 +186,14 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
     words = (round_label or "").split()
     shift = words[0] if words else ""
     rnd = " ".join(words[1:])
-    f_title = _font(_BOLD, 76)
     t2 = f" {shift}" if shift else ""
-    w1, w2 = _tw(d, TITLE, f_title), _tw(d, t2, f_title)
+    size = 76
+    while True:                                   # ชื่อกะยาว → ย่อหัวข้อ ไม่ให้ทับไอคอน
+        f_title = _font(_BOLD, size)
+        w1, w2 = _tw(d, TITLE, f_title), _tw(d, t2, f_title)
+        if w1 + w2 <= 2 * TITLE_HALF_W * S or size <= 40:
+            break
+        size -= 2
     x0, ty = (W * S - w1 - w2) / 2, 76 * S
     sd.text((x0, ty + 6 * S), TITLE + t2, font=f_title, fill=(0, 0, 0, 200), anchor="lm")
     glow.text((x0, ty), TITLE, font=f_title, fill=(60, 140, 255, 150), anchor="lm")
@@ -195,17 +204,32 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
 
     # ---------- ป้าย: วันที่ | รอบที่ N | เวลา ----------
     # แต่ละป้าย = รายการ (ข้อความ, ฟอนต์, สีไล่) ต่อกัน
-    f_lbl_t, f_val_t = _font(_MED, 38), _font(_BOLD, 44)
-    m = re.match(r"^(.*?)(\d+)\s*$", rnd)
-    pills = []
-    if date_text:
-        pills.append([(date_text, f_val_t, WHITE_GRAD)])
-    if rnd:
-        pills.append([(m.group(1), f_lbl_t, WHITE_GRAD), (m.group(2), f_val_t, GOLD_GRAD)] if m
-                     else [(rnd, f_val_t, WHITE_GRAD)])
-    pills.append([("เวลา ", f_lbl_t, WHITE_GRAD), (f"{time_text} น.", f_val_t, GOLD_GRAD)])
-    pad, gap = 30 * S, 22 * S                     # ห้ามกว้างเกิน → ทับไอคอนแชทซ้าย/ขวาของพื้นหลัง
-    widths = [sum(_tw(d, t, f) for t, f, _ in parts) + 2 * pad for parts in pills]
+    def build_pills(k: float, rnd_text: str):
+        f_lbl_t, f_val_t = _font(_MED, 38 * k), _font(_BOLD, 44 * k)
+        m = re.match(r"^(.*?)(\d+)\s*$", rnd_text)
+        out = []
+        if date_text:
+            out.append([(date_text, f_val_t, WHITE_GRAD)])
+        if rnd_text:
+            out.append([(m.group(1), f_lbl_t, WHITE_GRAD), (m.group(2), f_val_t, GOLD_GRAD)] if m
+                       else [(rnd_text, f_val_t, WHITE_GRAD)])
+        out.append([("เวลา ", f_lbl_t, WHITE_GRAD), (f"{time_text} น.", f_val_t, GOLD_GRAD)])
+        pad_, gap_ = 30 * S * k, 22 * S * k
+        ws = [sum(_tw(d, t, f) for t, f, _ in parts) + 2 * pad_ for parts in out]
+        return out, ws, pad_, gap_, sum(ws) + gap_ * (len(out) - 1)
+
+    # ข้อความยาว (เช่น "รอบที่ 2 (สำเนา)") → ย่อทั้งแถวลงทีละนิด · ย่อสุดแล้วยังไม่พอ → ตัดชื่อรอบใส่ …
+    limit = 2 * PILLS_HALF_W * S
+    k, rnd_fit = 1.0, rnd
+    pills, widths, pad, gap, total = build_pills(k, rnd_fit)
+    while total > limit and k > 0.62:
+        k -= 0.04
+        pills, widths, pad, gap, total = build_pills(k, rnd_fit)
+    base = rnd
+    while total > limit and len(base) > 1:
+        base = base[:-1]
+        rnd_fit = base.rstrip() + "…"
+        pills, widths, pad, gap, total = build_pills(k, rnd_fit)
     px = (W * S - sum(widths) - gap * (len(pills) - 1)) / 2
     py0, py1 = 138 * S, 212 * S
     cy = (py0 + py1) / 2
