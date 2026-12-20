@@ -75,7 +75,9 @@ check("30 webs taller", Image.open(io.BytesIO(big)).height > 1024, True)
 
 # ขอบกรณี: 0 เว็บ, 1 เว็บ, ชื่อยาว, เลขใหญ่, สีไม่รู้จัก, ชื่อรอบคำเดียว/ว่าง, ไม่มีวันที่
 for label, items in [("", []), ("รอบพิเศษ", [("A", 1)]),
-                     ("กะเช้า รอบที่ 2", [("VERYLONGWEBNAME999", 123456789), ("x", None)])]:
+                     ("กะเช้า รอบที่ 2", [("VERYLONGWEBNAME999", 123456789), ("x", None)]),
+                     ("กะดึก รอบที่ 2 (สำเนา)", [("A", 1)]),
+                     ("กะดึกพิเศษช่วงเทศกาลปีใหม่ รอบทดสอบระบบส่งรูปภาพใหม่ทั้งหมดครั้งที่ 12", [("A", 1)])]:
     try:
         b = CI.render_report_image(label, "09.00", "", items, {"A": "🟪", "x": None})
         check(f"edge render {label!r}", Image.open(io.BytesIO(b)).format, "JPEG")
@@ -286,6 +288,28 @@ async def _pv_flow():
 
 
 asyncio.run(_pv_flow())
+
+
+# ---------------- ข้อความทุกจุดในรูป: ตัวที่ฟอนต์ไม่มี / ยาว / ว่าง ----------------
+check("clean emoji+ctrl", CI.clean_text("Jun88 🎉\tเว็บ\x00 ใหม่  ✨"), "Jun88 เว็บ ใหม่")
+check("clean thai marks kept", CI.clean_text("ที่ไม่ น้ำ ญ่ำ"), "ที่ไม่ น้ำ ญ่ำ")
+check("clean None", CI.clean_text(None), "")
+for label, tm, dt, items in [
+    ("กะดึกพิเศษสุดๆช่วงเทศกาลปีใหม่และสงกรานต์รวมกัน 🎆 รอบที่ 9", "", "20/12/2569",
+     [("Jun88", 99999), ("🎉🎉", 5), ("เว็บใหม่ภาษาไทยชื่อยาวมาก", 12), ("SUPERMEGALONGWEBSITENAME2026", 88888), ("", 3)]),
+    ("", "", "", []),
+    ("🎆", "🕐", "📅", [("🎉", None)]),
+]:
+    try:
+        b = CI.render_report_image(label, tm, dt, items, {})
+        check(f"edge2 {label[:10]!r}", Image.open(io.BytesIO(b)).format, "JPEG")
+    except Exception as e:
+        check(f"edge2 {label[:10]!r}", repr(e), "no error")
+d0 = CI.ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+f, t = CI._fit_text(d0, "SUPERMEGALONGWEBSITENAME2026", CI._BOLD, 42, 150 * CI.S, min_size=22)
+check("fit_text truncates", t.endswith("…") and CI._tw(d0, t, f) <= 150 * CI.S, True)
+f, t = CI._fit_text(d0, "Jun88", CI._BOLD, 42, 186 * CI.S)
+check("fit_text short untouched", t, "Jun88")
 
 print(f"{passed} pass / {failed} fail")
 sys.exit(1 if failed else 0)

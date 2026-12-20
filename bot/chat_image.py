@@ -36,6 +36,10 @@ ROW_H, ROW_GAP = 100, 12
 PANEL_PAD_Y = 26
 COL_GAP = 30
 
+# พื้นที่ว่างกลางหัวรูป (วัดจากพื้นหลัง: ไอคอนหูฟังซ้าย / ฟองแชทขวา) — ข้อความยาวกว่านี้ → ย่อฟอนต์ลง
+TITLE_HALF_W = 440      # หัวข้อ: กว้างได้ ±440px จากกึ่งกลาง
+PILLS_HALF_W = 410      # แถวป้าย วันที่|รอบ|เวลา: ±410px (ไอคอนแชทเหลืองซ้ายล่างกินเข้ามามากกว่า)
+
 TITLE = "ตรวจสอบจำนวนแชท"
 LINE_LABEL = "ไลน์หลัก"
 
@@ -95,6 +99,42 @@ def _fit(d, text, path, size, max_w):
         size -= 2
         f = _font(path, size)
     return f
+
+
+def _fit_text(d, text, path, size, max_w, min_size=20):
+    """ย่อฟอนต์ถึง min_size แล้วยังยาวเกิน → ตัดท้ายใส่ … (ใช้กับชื่อ ห้ามใช้กับตัวเลข)"""
+    while True:
+        f = _font(path, size)
+        if _tw(d, text, f) <= max_w or size <= min_size:
+            break
+        size -= 2
+    base = text
+    while _tw(d, text, f) > max_w and len(base) > 1:
+        base = base[:-1]
+        text = base.rstrip() + "…"
+    return f, text
+
+
+_glyph_cache: dict = {}
+
+
+def _has_glyph(ch: str) -> bool:
+    """ฟอนต์ไทยไม่มีตัวนี้ (เช่น emoji) → วาดออกมาเป็นกล่องสี่เหลี่ยม ต้องตัดทิ้ง"""
+    if ch not in _glyph_cache:
+        def ink(c: str) -> bytes:
+            im = Image.new("L", (80, 80), 0)
+            ImageDraw.Draw(im).text((20, 10), c, font=_font(_BOLD, 20), fill=255)
+            return im.tobytes()
+        if "\uffff" not in _glyph_cache:
+            _glyph_cache["\uffff"] = ink("\uffff")     # รูปกล่องของตัวที่ฟอนต์ไม่มี
+        _glyph_cache[ch] = ch.isspace() or ink(ch) != _glyph_cache["\uffff"]
+    return _glyph_cache[ch]
+
+
+def clean_text(text) -> str:
+    """ข้อความจากข้อมูล (ชื่อเว็บ/ชื่อรอบ/วันที่/เวลา): ตัดตัวที่ฟอนต์ไม่มี + ตัวควบคุม + ช่องว่างซ้อน"""
+    t = "".join(ch for ch in str(text or "") if ch.isprintable() and _has_glyph(ch))
+    return " ".join(t.split())
 
 
 def _background(rows: int) -> Image.Image:
@@ -166,6 +206,7 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
                         items: list[tuple[str, int | None]], emojis: dict | None = None) -> bytes:
     _check_thai_layout()
     emojis = emojis or {}
+    round_label, time_text, date_text = clean_text(round_label), clean_text(time_text), clean_text(date_text)
     n = len(items)
     rows = max(1, (n + 1) // 2)
     bg = _background(rows)
@@ -182,9 +223,19 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
     words = (round_label or "").split()
     shift = words[0] if words else ""
     rnd = " ".join(words[1:])
-    f_title = _font(_BOLD, 76)
     t2 = f" {shift}" if shift else ""
-    w1, w2 = _tw(d, TITLE, f_title), _tw(d, t2, f_title)
+    size = 76
+    while True:                                   # ชื่อกะยาว → ย่อหัวข้อ ไม่ให้ทับไอคอน
+        f_title = _font(_BOLD, size)
+        w1, w2 = _tw(d, TITLE, f_title), _tw(d, t2, f_title)
+        if w1 + w2 <= 2 * TITLE_HALF_W * S or size <= 48:
+            break
+        size -= 2
+    base = t2
+    while w1 + w2 > 2 * TITLE_HALF_W * S and len(base) > 2:   # ย่อสุดแล้วยังยาว → ตัดชื่อกะใส่ …
+        base = base[:-1]
+        t2 = base.rstrip() + "…"
+        w2 = _tw(d, t2, f_title)
     x0, ty = (W * S - w1 - w2) / 2, 76 * S
     sd.text((x0, ty + 6 * S), TITLE + t2, font=f_title, fill=(0, 0, 0, 200), anchor="lm")
     glow.text((x0, ty), TITLE, font=f_title, fill=(60, 140, 255, 150), anchor="lm")
@@ -195,17 +246,33 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
 
     # ---------- ป้าย: วันที่ | รอบที่ N | เวลา ----------
     # แต่ละป้าย = รายการ (ข้อความ, ฟอนต์, สีไล่) ต่อกัน
-    f_lbl_t, f_val_t = _font(_MED, 38), _font(_BOLD, 44)
-    m = re.match(r"^(.*?)(\d+)\s*$", rnd)
-    pills = []
-    if date_text:
-        pills.append([(date_text, f_val_t, WHITE_GRAD)])
-    if rnd:
-        pills.append([(m.group(1), f_lbl_t, WHITE_GRAD), (m.group(2), f_val_t, GOLD_GRAD)] if m
-                     else [(rnd, f_val_t, WHITE_GRAD)])
-    pills.append([("เวลา ", f_lbl_t, WHITE_GRAD), (f"{time_text} น.", f_val_t, GOLD_GRAD)])
-    pad, gap = 30 * S, 22 * S                     # ห้ามกว้างเกิน → ทับไอคอนแชทซ้าย/ขวาของพื้นหลัง
-    widths = [sum(_tw(d, t, f) for t, f, _ in parts) + 2 * pad for parts in pills]
+    def build_pills(k: float, rnd_text: str):
+        f_lbl_t, f_val_t = _font(_MED, 38 * k), _font(_BOLD, 44 * k)
+        m = re.match(r"^(.*?)(\d+)\s*$", rnd_text)
+        out = []
+        if date_text:
+            out.append([(date_text, f_val_t, WHITE_GRAD)])
+        if rnd_text:
+            out.append([(m.group(1), f_lbl_t, WHITE_GRAD), (m.group(2), f_val_t, GOLD_GRAD)] if m
+                       else [(rnd_text, f_val_t, WHITE_GRAD)])
+        if time_text:
+            out.append([("เวลา ", f_lbl_t, WHITE_GRAD), (f"{time_text} น.", f_val_t, GOLD_GRAD)])
+        pad_, gap_ = 30 * S * k, 22 * S * k
+        ws = [sum(_tw(d, t, f) for t, f, _ in parts) + 2 * pad_ for parts in out]
+        return out, ws, pad_, gap_, sum(ws) + gap_ * (len(out) - 1)
+
+    # ข้อความยาว (เช่น "รอบที่ 2 (สำเนา)") → ย่อทั้งแถวลงทีละนิด · ย่อสุดแล้วยังไม่พอ → ตัดชื่อรอบใส่ …
+    limit = 2 * PILLS_HALF_W * S
+    k, rnd_fit = 1.0, rnd
+    pills, widths, pad, gap, total = build_pills(k, rnd_fit)
+    while total > limit and k > 0.62:
+        k -= 0.04
+        pills, widths, pad, gap, total = build_pills(k, rnd_fit)
+    base = rnd
+    while total > limit and len(base) > 1:
+        base = base[:-1]
+        rnd_fit = base.rstrip() + "…"
+        pills, widths, pad, gap, total = build_pills(k, rnd_fit)
     px = (W * S - sum(widths) - gap * (len(pills) - 1)) / 2
     py0, py1 = 138 * S, 212 * S
     cy = (py0 + py1) / 2
@@ -248,7 +315,7 @@ def render_report_image(round_label: str, time_text: str, date_text: str,
         th = rh - 18 * S
         tag = _slice3(_asset(os.path.join(_ASSETS, "badges", f"{badge}.png")), tag_w * S, th)
         layer.alpha_composite(tag, (int(tx0), int(ty0)))
-        f_web = _fit(d, web, _BOLD, 42, (tag_w - 44) * S)
+        f_web, web = _fit_text(d, clean_text(web) or "-", _BOLD, 42, (tag_w - 44) * S, min_size=22)
         tcx, tcy = tx0 + tag_w * S / 2, ty0 + th / 2
         d.text((tcx, tcy), web, font=f_web, fill=fg, anchor="mm",
                stroke_width=2 * S if fg != INK else 0, stroke_fill=(0, 0, 0, 90))
