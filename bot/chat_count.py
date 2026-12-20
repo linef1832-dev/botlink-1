@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import difflib
 import io
 import json
@@ -38,6 +39,9 @@ SETTINGS_TABLE = "chatcount_settings"
 SCHEDULES_TABLE = "chatcount_schedules"
 ROUNDS_TABLE = "chatcount_rounds"
 ANSWERS_TABLE = "chatcount_answers"
+PREVIEW_TABLE = "chatcount_preview"   # รูปตัวอย่างล่าสุด 2 แถว (full/partial) เขียนทับ — หน้าแก้ไขรอบเวลา K36 ใช้แสดง
+PREVIEW_RETRY = 600                   # วาด/บันทึกตัวอย่างไม่ได้ → รอ 10 นาทีค่อยลองใหม่
+PREVIEW_WIDTH = 720
 # ส่ง Telegram ไม่ได้เพราะยังไม่มีปลายทาง/ยังไม่เชื่อมต่อ → ส่งข้อความแทนก็ไม่ได้เหมือนกัน ไม่ต้องลองซ้ำ
 _NO_TARGET_ERRORS = ("Telegram ยังไม่เชื่อมต่อ", "ยังไม่ได้เลือกกลุ่ม Telegram", "บัญชี Telegram นี้ไม่ได้อยู่ในกลุ่ม")
 
@@ -376,6 +380,26 @@ def build_report_image(rnd: dict, ev: dict, force: bool, emojis: dict | None = N
     )
 
 
+PREVIEW_COUNTS = (2, 0, 9, 3, 7, 1, 0, 4, 5, 3)   # เลขสมมติชุดเดียวกับตัวอย่างข้อความใน K36
+
+
+def build_preview_images(names: list[str], emojis: dict, day: date) -> dict[str, bytes]:
+    """รูปตัวอย่าง 2 แบบ: full = ตอบครบ · partial = ส่งเท่าที่มี (2 เว็บท้ายยังไม่ตอบ) — เหมือนพรีวิวข้อความใน K36"""
+    from PIL import Image
+    from chat_image import render_report_image
+    out = {}
+    for mode in ("full", "partial"):
+        miss = set(names[-2:]) if mode == "partial" else set()
+        items = [(w, None if w in miss else PREVIEW_COUNTS[i % len(PREVIEW_COUNTS)]) for i, w in enumerate(names)]
+        raw = render_report_image("กะเช้า รอบที่ 1", "12.00", thai_date(day), items, emojis)
+        im = Image.open(io.BytesIO(raw))
+        im = im.resize((PREVIEW_WIDTH, round(im.height * PREVIEW_WIDTH / im.width)), Image.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=82)
+        out[mode] = buf.getvalue()
+    return out
+
+
 SEND_MODES = ("image", "image_text", "text")      # รูป / รูป+ข้อความ / ข้อความ (ตั้งในหน้าแก้ไขรอบเวลา K36)
 CAPTION_MAX = 1024                                # Telegram จำกัดข้อความใต้รูป
 
@@ -434,6 +458,9 @@ class ChatCount:
         self._last_channels: list = []
         self._tg_cache: dict[str, object] = {}
         self._tg_cache_owner = None
+        self._preview_sig: str | None = None        # ชุดเว็บ+สี+วันที่ ที่วาดตัวอย่างไปแล้ว
+        self._preview_task: asyncio.Task | None = None
+        self._preview_retry_at = 0.0
 
     # ---------------- ตัวช่วย ----------------
     async def _db(self, fn):
@@ -534,6 +561,7 @@ class ChatCount:
         self.web_names = names
         # จุดสี {สี}: ตั้งค่าระบบ → รายการเว็บ ก่อน · ยังไม่เคยตั้งที่นั่น → ค่าเดิมในหน้านับแชท
         self.color_webs = merge_team_emojis(team_raw, self.webs)
+        self._maybe_preview()
 
         if time_module.time() - self._last_channel_publish > CHANNEL_PUBLISH_EVERY:
             await self.publish_channels()
@@ -708,6 +736,34 @@ class ChatCount:
         if "send_mode" in s:                       # มีคอลัมน์แล้วเท่านั้น (ก่อนรัน sql/chatcount_send_mode.sql ใส่ไม่ได้)
             row["send_mode"] = normalize_send_mode(s.get("send_mode"))
         return row
+
+    # ---------------- รูปตัวอย่างในหน้าแก้ไขรอบเวลา ----------------
+    def _maybe_preview(self) -> None:
+        """รายชื่อเว็บ/จุดสี/วันเปลี่ยน → วาดตัวอย่างใหม่เบื้องหลัง (ไม่หน่วงรอบ sync)"""
+        if not self.web_names:
+            return
+        emojis = web_emoji_map(self.color_webs or self.webs)
+        day = datetime.now(TH_TZ).date()
+        sig = json.dumps([[w, emojis.get(w, "")] for w in self.web_names] + [day.isoformat()], ensure_ascii=False)
+        if sig == self._preview_sig or time_module.time() < self._preview_retry_at:
+            return
+        if self._preview_task is not None and not self._preview_task.done():
+            return
+        self._preview_task = spawn(self._publish_preview(sig, list(self.web_names), emojis, day))
+
+    async def _publish_preview(self, sig: str, names: list[str], emojis: dict, day: date) -> None:
+        try:
+            imgs = await asyncio.to_thread(build_preview_images, names, emojis, day)
+            now = datetime.now(timezone.utc).isoformat()
+            rows = [{"mode": m, "image": "data:image/jpeg;base64," + base64.b64encode(b).decode(), "updated_at": now}
+                    for m, b in imgs.items()]
+            await self._db(lambda: self.db.from_(PREVIEW_TABLE).upsert(rows, on_conflict="mode").execute())
+            self._preview_sig = sig
+            logger.info(f"[CHATCOUNT] อัปเดตรูปตัวอย่าง ({len(names)} เว็บ, "
+                        f"{' + '.join(f'{len(b) // 1024}KB' for b in imgs.values())})")
+        except Exception as e:
+            self._preview_retry_at = time_module.time() + PREVIEW_RETRY
+            logger.warning(f"[CHATCOUNT] อัปเดตรูปตัวอย่างไม่ได้ (ลองใหม่ใน 10 นาที): {type(e).__name__}: {e}")
 
     # ---------------- ส่งคำถามเข้าห้อง ----------------
     async def _post_round(self, r: dict) -> None:
