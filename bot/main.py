@@ -671,6 +671,13 @@ def _close_break_ids(table: str, ids: list, now: datetime) -> None:
 def _open_break_in(table: str, staff_name: str, reason: str, now: datetime, chat_id: str = "") -> None:
     break_date = get_break_date_from_time(now)
 
+    # ลองใหม่หลังครั้งก่อนบันทึกได้จริงแต่ตอบกลับหลุด → มีแล้ว ไม่ต้องเพิ่มซ้ำ (และห้ามไปปิดของตัวเอง)
+    have = supabase.from_(table).select("id").eq("staff_name", staff_name) \
+        .eq("break_start", now.isoformat()).limit(1).execute()
+    if have.data:
+        logger.info(f"[{table}] {staff_name} มี record เริ่มพักเวลานี้อยู่แล้ว → ข้าม")
+        return
+
     # ถ้ายังมี record ที่ยังไม่ปิดอยู่ → ปิดก่อนแล้วเปิดใหม่ (กรณีบอท Telegram รีเซทข้ามตี 1)
     ids = _find_open_break_ids(table, staff_name, now)
     if ids:
@@ -707,10 +714,8 @@ async def supabase_open_break(staff_name: str, activity: str, timestamp_str: str
     reason = get_break_reason(activity)
     cid = norm_chat_id(chat_id)
     for table in BREAK_TABLES:
-        try:
-            await sb(lambda t=table: _open_break_in(t, staff_name, reason, now, cid))
-        except Exception as e:
-            logger.error(f"[{table}] supabase_open_break error: {e}")
+        await _break_write(table, staff_name, "เริ่มพัก",
+                           lambda t=table: _open_break_in(t, staff_name, reason, now, cid))
 
 
 async def _break_logged(staff_name: str, timestamp_str: str | None) -> bool:
@@ -729,16 +734,40 @@ async def _break_logged(staff_name: str, timestamp_str: str | None) -> bool:
         return True          # เช็คไม่ได้ → ไม่เสี่ยงลงซ้ำ
 
 
+BREAK_WRITE_TRIES = 3                 # บันทึกพักไม่สำเร็จ (เน็ต/ฐานข้อมูลสะดุด) → ลองใหม่กี่ครั้ง
+BREAK_WRITE_BACKOFF = (1, 3)          # รอกี่วินาทีก่อนลองครั้งที่ 2, 3
+
+
+async def _break_write(table: str, staff_name: str, what: str, fn) -> None:
+    """เขียนพักลงตารางเดียว: พลาด → ลองใหม่ · ลองครบแล้วยังไม่ได้ → แจ้งห้องสถานะบอท (ไม่งั้นรายการค้างเงียบๆ)"""
+    for attempt in range(BREAK_WRITE_TRIES):
+        try:
+            await sb(fn)
+            if attempt:
+                logger.info(f"[{table}] {what}ของ {staff_name} สำเร็จในครั้งที่ {attempt + 1}")
+            return
+        except Exception as e:
+            err = e
+            logger.warning(f"[{table}] {what}ของ {staff_name} ไม่สำเร็จ (ครั้งที่ {attempt + 1}): {e}")
+            if attempt < BREAK_WRITE_TRIES - 1:
+                await asyncio.sleep(BREAK_WRITE_BACKOFF[min(attempt, len(BREAK_WRITE_BACKOFF) - 1)])
+    logger.error(f"[{table}] {what}ของ {staff_name} ไม่สำเร็จ ลอง {BREAK_WRITE_TRIES} ครั้งแล้ว: {err}")
+    try:
+        await discord_bot.send_status(f"⚠️ {what}ของ **{staff_name}** ลงตาราง `{table}` ไม่สำเร็จ "
+                                      f"(ลอง {BREAK_WRITE_TRIES} ครั้ง) — ตรวจรายการพักของคนนี้ใน K36\n"
+                                      f"`{type(err).__name__}: {str(err)[:150]}`")
+    except Exception:
+        pass
+
+
 async def supabase_close_break(staff_name: str, timestamp_str: str | None = None) -> None:
     """ปิด break_end ให้ record ที่ยังเปิดอยู่ของคนนี้ ในทุกตารางใน BREAK_TABLES"""
     if not supabase:
         return
     now = parse_telegram_timestamp(timestamp_str) or get_thai_time()
     for table in BREAK_TABLES:
-        try:
-            await sb(lambda t=table: _close_break_in(t, staff_name, now))
-        except Exception as e:
-            logger.error(f"[{table}] supabase_close_break error: {e}")
+        # ปิดซ้ำได้ปลอดภัย: หา record ที่ยังเปิดอยู่ใหม่ทุกครั้ง
+        await _break_write(table, staff_name, "ปิดพัก", lambda t=table: _close_break_in(t, staff_name, now))
 
 
 def parse_message(text: str, group_name: str, chat_id: str = "") -> dict | None:
@@ -1875,9 +1904,18 @@ async def supabase_restore_open_breaks() -> None:
             _out_restored = True
             return
         restored = 0
+        stale: list[str] = []
         for r in res.data:
             tid = TID_BY_NAME.get(r["staff_name"])
             chat_id = str(r.get("chat_id") or "")
+            try:
+                st = datetime.fromisoformat(str(r.get("break_start"))).astimezone(TH_TZ)
+            except (TypeError, ValueError):
+                st = None
+            if st is not None and now - st > timedelta(hours=STALE_BREAK_HOURS):
+                # พักค้างนานผิดปกติ (น่าจะปิดไม่สำเร็จ) → ไม่นับว่ายังพัก: ไม่เตือนซ้ำ ไม่ลากเก็บตกย้อน 3 ชม.
+                stale.append(f"{r['staff_name']} ({st:%d/%m %H:%M} · {r.get('break_reason') or '-'})")
+                continue
             if tid and tid not in _currently_out:
                 _currently_out[tid] = chat_id
                 restored += 1
@@ -1901,9 +1939,21 @@ async def supabase_restore_open_breaks() -> None:
                     "prewarned": limit is None or over > -OVERDUE_PREWARN_MINUTES,
                 }
         logger.info(f"[Supabase] Restored {restored} open break sessions → _currently_out")
+        if stale:
+            logger.warning(f"[Supabase] ข้ามพักค้างเกิน {STALE_BREAK_HOURS} ชม.: {', '.join(stale)}")
+            spawn(_notify_stale_breaks(stale))
         _out_restored = True
     except Exception as e:
         logger.error(f"[Supabase] supabase_restore_open_breaks error: {e}")
+
+
+async def _notify_stale_breaks(stale: list[str]) -> None:
+    try:
+        await discord_bot.wait_until_ready_event()
+        await discord_bot.send_status(f"⚠️ มีรายการพักค้างเกิน {STALE_BREAK_HOURS} ชม. (ยังไม่มีเวลากลับ) — บอทไม่นับว่ายังพัก "
+                                      f"ตรวจใน K36:\n" + "\n".join(f"• {x}" for x in stale[:15]))
+    except Exception:
+        pass
 
 
 _bg_started = False
@@ -2236,6 +2286,7 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
 
 # เวลาข้อความ Telegram ล่าสุดที่บอทเห็น (เก็บใน settings) → หลังรีสตาร์ทรู้ว่าต้องเก็บตกตั้งแต่เมื่อไหร่
 TG_LAST_SEEN_KEY = "botlink_tg_last_seen"
+STALE_BREAK_HOURS = 12            # ตอนรีสตาร์ท: พักที่ยังไม่ปิดนานกว่านี้ = ค้างผิดปกติ ไม่นับว่ายังพัก
 REPLAY_MAX_MINUTES = 180          # เก็บตกย้อนหลังได้ไม่เกินกี่นาที (บอทปิดนานกว่านี้ = ถือว่าตกไปแล้ว)
 REPLAY_DEFAULT_MINUTES = 120      # ไม่รู้ว่าปิดตั้งแต่เมื่อไหร่ (ครั้งแรก) → ย้อนดูเท่านี้ (ปลอดภัย เพราะเช็คกับฐานข้อมูลก่อนทำซ้ำ)
 _tg_last_seen: datetime | None = None
