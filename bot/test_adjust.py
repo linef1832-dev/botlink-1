@@ -651,11 +651,14 @@ class HistTG(TG):
     def __init__(self):
         self.hist, self.reads, self.fail = {}, [], set()
 
-    async def iter_messages(self, ent, limit=None):
-        self.reads.append(ent)
+    async def iter_messages(self, ent, limit=None, search=None):
+        self.reads.append((ent, search) if search else ent)
         if ent in self.fail:
             raise RuntimeError("CHANNEL_PRIVATE")
-        for m in sorted(self.hist.get(ent, []), key=lambda m: m.date, reverse=True)[:limit]:
+        got = sorted(self.hist.get(ent, []), key=lambda m: m.date, reverse=True)
+        if search:                                     # Telegram ค้นในข้อความ (เหมือนกดค้นในแอป)
+            got = [m for m in got if search in (getattr(m, "message", "") or "")]
+        for m in got[:limit]:
             yield m
 
     async def get_messages(self, ent, ids=None):
@@ -925,5 +928,137 @@ async def scenario_discord():
 
 
 asyncio.run(scenario_discord())
+
+
+async def scenario_missed():
+    """บอทพลาดข้อความสดในกลุ่มปลายทาง → รอบตามเก็บต้องค้นเจอและปิดงานให้"""
+    db = DB(); tg = HistTG()
+    ar = make(db, [Member("1", ROOM1)])
+    ar.get_tg_client = lambda: tg
+    ar.groups = {"1234567890": {"web": "Jun88", "name": "Jun88-88OK", "raw": "-1001234567890"}}
+    ar.dests = {"8880000001": {"web": "Jun88", "name": "Jun88-ปรับยอด", "raw": "-1008880000001"},
+                "8880000003": {"web": "MK8", "name": "MK8-ประสานงาน", "raw": "-1008880000003"}}
+    S, DJ, DM = -1001234567890, -1008880000001, -1008880000003
+    now = datetime.now(timezone.utc)
+    refs = lambda: {r["ref"]: r for r in db.tables.get("adjust_refs", [])}
+
+    src = Msg(1, "BD20261224151304lrz1d", date=now)
+    tg.hist[S] = [src]
+    await ar.on_new_message(src, S)                     # บอทเห็นต้นทางปกติ
+    check("missed: source saved as pending", refs()["BD20261224151304lrz1d"]["status"], "pending")
+
+    # Forward เข้ากลุ่มปลายทางแล้ว แต่บอทไม่ได้รับข้อความสด (ใส่เข้าประวัติเฉยๆ ไม่เรียก on_new_message)
+    fwd = Msg(99870, "BD20261224151304lrz1d", sender="AMOL-GARETH-Vv72", date=now)
+    tg.hist[DJ] = [fwd]
+    check("missed: still pending before sweep", refs()["BD20261224151304lrz1d"]["status"], "pending")
+    n = await ar.recheck_missed_forwards()
+    r = refs()["BD20261224151304lrz1d"]
+    check("missed: sweep finds it → done", (n, r["status"], r["done_by"], r["done_message_id"]), (1, "done", "AMOL-GARETH-Vv72", 99870))
+    check("missed: written to dest book", [(d["ref"], d["message_id"]) for d in db.tables["adjust_dest_seen"]],
+          [("BD20261224151304lrz1d", 99870)])
+
+    # ปิดแล้วต้องไม่ปิดซ้ำ และไม่ต้องไปค้นอีก
+    tg.reads.clear()
+    check("missed: nothing to do when all done", (await ar.recheck_missed_forwards(), tg.reads), (0, []))
+
+    # ยังไม่ได้ Forward จริง → ต้องไม่แตะอะไรเลย
+    src2 = Msg(2, "BD20261224183501ImQkb", date=now)
+    tg.hist[S].append(src2)
+    await ar.on_new_message(src2, S)
+    check("missed: not forwarded → untouched", (await ar.recheck_missed_forwards(), refs()["BD20261224183501ImQkb"]["status"]), (0, "pending"))
+
+    # ไม่ค้นเลขเดิมซ้ำถี่ ๆ (กันยิง Telegram รัว)
+    tg.reads.clear()
+    check("missed: throttled, no repeat search", (await ar.recheck_missed_forwards(), tg.reads), (0, []))
+
+    # Forward ไปกลุ่มของเว็บอื่น → ตัวตามเก็บค้นเฉพาะกลุ่มที่ถูก จึงต้องไม่ปิดงานให้
+    ar._missed_tried.clear()
+    tg.hist[DM] = [Msg(5001, "BD20261224183501ImQkb", sender="คนอื่น", date=now)]
+    check("missed: wrong group not closed", (await ar.recheck_missed_forwards(), refs()["BD20261224183501ImQkb"]["status"]), (0, "pending"))
+
+    # หัวหน้าปิดเองว่า "ตรวจสอบแล้ว" (ไม่ต้อง Forward) → ตัวตามเก็บต้องไม่ไปเปลี่ยน
+    ar._missed_tried.clear()
+    refs()["BD20261224183501ImQkb"]["status"] = "checked"
+    tg.hist[DJ].append(Msg(99880, "BD20261224183501ImQkb", sender="ใครสักคน", date=now))
+    check("missed: checked by human is left alone", (await ar.recheck_missed_forwards(), refs()["BD20261224183501ImQkb"]["status"]), (0, "checked"))
+
+    # เลขเก่ากว่าช่วงที่มองย้อน → ไม่ค้น
+    ar._missed_tried.clear()
+    refs()["BD20261224183501ImQkb"]["status"] = "pending"
+    refs()["BD20261224183501ImQkb"]["msg_time"] = (now - timedelta(days=9)).isoformat()
+    check("missed: older than window → skipped", (await ar.recheck_missed_forwards(), refs()["BD20261224183501ImQkb"]["status"]), (0, "pending"))
+
+    # ปิดการทำงานด้วยค่าตั้งค่า
+    ar._missed_tried.clear()
+    refs()["BD20261224183501ImQkb"]["msg_time"] = now.isoformat()
+    ar.missed_days = 0
+    tg.reads.clear()
+    check("missed: 0 = off", (await ar.recheck_missed_forwards(), tg.reads), (0, []))
+    ar.missed_days = A.MISSED_DEFAULT_DAYS
+
+    # Telegram ขอให้ช้าลง → หยุดรอบนี้เงียบ ๆ ไม่พัง
+    class FloodWaitError(Exception):
+        seconds = 30
+    async def flood(*a, **k):
+        raise FloodWaitError()
+        yield
+    ar._missed_tried.clear()
+    tg.iter_messages = flood
+    check("missed: flood wait → stop quietly", await ar.recheck_missed_forwards(), 0)
+
+    check("parse_missed_days", [A.parse_missed_days(x) for x in (None, "", "abc", "0", 0, "-2", "1", "5", '"7"', 999)],
+          [3, 3, 3, 0, 0, 0, 1, 5, 7, 30])
+
+
+asyncio.run(scenario_missed())
+
+
+async def scenario_shift_switch():
+    """เปิด/ปิดระบบปรับยอดตามกะ — กะที่ปิดต้องไม่มอบหมายอัตโนมัติ"""
+    db = DB()
+    ar = make(db, [Member("1", ROOM1)])
+    ar.groups = {"1234567890": {"web": "Jun88", "name": "Jun88-88OK", "raw": "-1001234567890"}}
+    nick.REG = nick.load_registry({"shifts": '[{"id":"กะเช้า","order":1},{"id":"กะกลาง","order":2},{"id":"กะดึก","order":3}]',
+                                   "open_time_เช้า": "08:00", "close_time_เช้า": "20:00",
+                                   "open_time_กลาง": "11:00", "close_time_กลาง": "23:00",
+                                   "open_time_ดึก": "20:00", "close_time_ดึก": "08:00"})
+    refs = lambda: {r["ref"]: r for r in db.tables.get("adjust_refs", [])}
+    t_mid = datetime(2026, 12, 24, 22, 51, tzinfo=TH)        # 10 นาทีก่อนเลิกกะกลาง
+    t_day = datetime(2026, 12, 24, 19, 51, tzinfo=TH)        # 10 นาทีก่อนเลิกกะเช้า
+    check("shift: ending shift at 22:51 is กะกลาง", ar.ending_shift(t_mid), "กะกลาง")
+
+    check("parse_shifts", [sorted(A.parse_shifts(x)) for x in (None, "", "[]", '["กะเช้า","กะดึก"]', '["  "]', '"x"')],
+          [[], [], [], sorted(["กะเช้า", "กะดึก"]), [], []])
+    check("shift_on default = all shifts", [ar.shift_on(x) for x in ("กะเช้า", "กะกลาง", "กะดึก", None)], [True, True, True, True])
+
+    await ar.on_new_message(Msg(70, "BD70000000000000"), -1001234567890)
+    ar.shifts = {"กะเช้า", "กะดึก"}                            # ปิดกะกลาง
+    check("shift: off shift → no auto assign", (await ar.remind_tick(t_mid), refs()["BD70000000000000"]["status"]), (0, "pending"))
+    check("shift: on shift still assigns", (await ar.remind_tick(t_day), refs()["BD70000000000000"]["status"]), (1, "assign"))
+
+    # เลขที่เข้ามาระหว่างกะที่ปิด ไม่หาย — ไปโดนกวาดรอบของกะถัดไปที่เปิดไว้
+    await ar.on_new_message(Msg(71, "BD71000000000000"), -1001234567890)
+    await ar.remind_tick(t_mid)
+    check("shift: waits for next open shift", refs()["BD71000000000000"]["status"], "pending")
+    check("shift: next open shift picks it up",
+          (await ar.remind_tick(datetime(2026, 12, 25, 7, 51, tzinfo=TH)), refs()["BD71000000000000"]["status"]), (1, "assign"))
+
+    # เก็บเลขจากกลุ่มต้นทางยังทำงานตลอด ไม่ขึ้นกับกะ
+    ar.shifts = {"กะเช้า"}
+    await ar.on_new_message(Msg(72, "BD72000000000000"), -1001234567890)
+    check("shift: still collects refs 24h", "BD72000000000000" in refs(), True)
+
+    # อ่านค่าจากฐานข้อมูล
+    db.tables["adjust_groups"] = []
+    db.tables["settings"] = [{"key": "adjust_shifts", "value": '["กะเช้า","กะดึก"]'}]
+    await ar.load_config()
+    check("shift: loaded from settings", (sorted(ar.shifts), ar.shift_on("กะกลาง"), ar.shift_on("กะเช้า")),
+          (sorted(["กะเช้า", "กะดึก"]), False, True))
+    db.tables["settings"] = []
+    await ar.load_config()
+    check("shift: cleared → all shifts", (ar.shifts, ar.shift_on("กะกลาง")), (set(), True))
+
+
+asyncio.run(scenario_shift_switch())
 print(f"{ok} pass / {fail} fail")
 sys.exit(1 if fail else 0)

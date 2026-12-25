@@ -54,6 +54,12 @@ BACKFILL_HOURS = 3                # เปิดบอทใหม่ → ไล
 RECHECK_HOURS = 24                # เปิดบอทใหม่ → ตรวจว่าข้อความที่เก็บไว้ถูกแก้/ลบระหว่างบอทปิดไหม
 RECHECK_KEY = "adjust_recheck_min"   # ไล่เช็คข้อความถูกแก้/ลบทุกกี่นาที (Telegram ไม่ส่งแจ้งลบ/แก้ของกลุ่มใหญ่มาให้เสมอ) · 0 = ปิด
 RECHECK_DEFAULT_MIN = 10
+SHIFTS_KEY = "adjust_shifts"         # กะที่เปิดใช้งานระบบปรับยอด (JSON list ชื่อกะ) · ว่าง/ไม่มี = ทุกกะ
+MISSED_KEY = "adjust_missed_days"    # ตามเก็บ Forward ที่พลาด ย้อนหลังกี่วัน · 0 = ปิด
+MISSED_DEFAULT_DAYS = 3
+MISSED_MAX_PER_ROUND = 30            # ค้นได้สูงสุดกี่เลขต่อรอบ (กันยิง Telegram ถี่)
+MISSED_RETRY_MIN = 10                # ไม่ค้นเลขเดิมซ้ำภายในกี่นาที
+MISSED_STATUSES = ("pending", "assign", "waiting", "assigned")   # ที่ยังไม่จบ (ไม่แตะ checked ที่หัวหน้าปิดเอง)
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 TH_TZ = timezone(timedelta(hours=7))
 
@@ -172,6 +178,26 @@ def parse_depts(v) -> set[str]:
     return {str(x).strip().lower() for x in lst if str(x).strip()}
 
 
+def parse_shifts(v) -> set[str]:
+    """settings.adjust_shifts (JSON list ชื่อกะ) → set · ว่าง/อ่านไม่ออก = ทุกกะ"""
+    try:
+        lst = json.loads(v) if isinstance(v, str) else v
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(lst, list):
+        return set()
+    return {str(x).strip() for x in lst if str(x).strip()}
+
+
+def parse_missed_days(v) -> int:
+    """settings.adjust_missed_days → วัน (ไม่ใส่/อ่านไม่ออก = ค่าเริ่มต้น · 0 = ปิด · สูงสุด 30)"""
+    try:
+        n = int(float(str(v).strip().strip('"')))
+    except (TypeError, ValueError):
+        return MISSED_DEFAULT_DAYS
+    return 0 if n <= 0 else min(n, 30)
+
+
 def parse_recheck_min(v) -> int:
     """settings.adjust_recheck_min → นาที (ไม่ใส่/อ่านไม่ออก = ค่าเริ่มต้น · 0 = ปิด · ต่ำสุด 2 นาที สูงสุด 1 วัน)"""
     try:
@@ -250,6 +276,9 @@ class AdjustRefs:
         self._catchup_task = None
         self._recheck_task = None
         self.recheck_min = RECHECK_DEFAULT_MIN
+        self.shifts: set[str] = set()         # กะที่เปิดใช้งาน (ว่าง = ทุกกะ)
+        self.missed_days = MISSED_DEFAULT_DAYS
+        self._missed_tried: dict[str, float] = {}    # ref → เวลาที่ค้นในกลุ่มปลายทางล่าสุด
 
     # ---------------- ตัวช่วย ----------------
     async def _db(self, fn):
@@ -283,7 +312,7 @@ class AdjustRefs:
             return
         try:
             g = await self._db(lambda: self.db.from_(GROUPS_TABLE).select("web, chat_id, name, active, kind").execute())
-            p = await self._db(lambda: self.db.from_("settings").select("key, value").in_("key", [PREFIX_KEY, RECHECK_KEY, DEPTS_KEY]).execute())
+            p = await self._db(lambda: self.db.from_("settings").select("key, value").in_("key", [PREFIX_KEY, RECHECK_KEY, DEPTS_KEY, SHIFTS_KEY, MISSED_KEY]).execute())
         except Exception as e:
             if not self.config_loaded:
                 logger.warning(f"[ADJUST] โหลดตั้งค่าไม่ได้ (ยังไม่ได้สร้างตาราง?): {e}")
@@ -306,6 +335,11 @@ class AdjustRefs:
         if depts != self.depts:
             logger.info(f"[ADJUST] แผนกที่รับงานปรับยอด: {', '.join(sorted(depts)) or 'ทุกแผนก'}")
         self.depts = depts
+        shifts = parse_shifts(conf.get(SHIFTS_KEY))
+        if shifts != self.shifts:
+            logger.info(f"[ADJUST] กะที่เปิดใช้งาน: {', '.join(sorted(shifts)) or 'ทุกกะ'}")
+        self.shifts = shifts
+        self.missed_days = parse_missed_days(conf.get(MISSED_KEY))
         if groups != self.groups or dests != self.dests or prefixes != self.prefixes or not self.config_loaded:
             logger.info(f"[ADJUST] ฟังกลุ่มต้นทาง {len(groups)} · ปลายทาง {len(dests)} · ตัวขึ้นต้น {', '.join(prefixes) or '-'}")
         self.groups, self.dests, self.prefixes = groups, dests, prefixes
@@ -706,6 +740,10 @@ class AdjustRefs:
                 logger.warning(f"[ADJUST] เก็บตกกลุ่ม {g.get('name') or chat_id} ไม่ได้: {e}")
         # ข้อความเก่าที่ถูกแก้/ลบตอนบอทปิด
         edited, deleted = await self.recheck_changes(client)
+        try:
+            await self.recheck_missed_forwards(client)     # Forward ที่เข้ามาตอนบอทปิด (เก่ากว่าช่วงเก็บตก)
+        except Exception as e:
+            logger.warning(f"[ADJUST] ตามเก็บ Forward ที่พลาดไม่ได้: {e}")
         if added or edited or deleted:
             logger.info(f"[ADJUST] เก็บตก: เลขใหม่ {added} · ถูกแก้ {edited} · ถูกลบ {deleted}")
 
@@ -715,6 +753,7 @@ class AdjustRefs:
             e, d = await self.recheck_changes()
             took = asyncio.get_running_loop().time() - t0
             logger.info(f"[ADJUST] ตรวจข้อความถูกแก้/ลบ: {took:.1f} วิ · ถูกแก้ {e} · ถูกลบ {d}")
+            await self.recheck_missed_forwards()           # ตามเก็บ Forward ที่บอทพลาด
         except Exception as e:
             logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบไม่ได้: {e}")
 
@@ -786,6 +825,60 @@ class AdjustRefs:
             else:
                 logger.warning(f"[ADJUST] ตรวจข้อความที่ถูกแก้/ลบย้อนหลังไม่ได้: {e}")
         return edited, deleted
+
+    async def recheck_missed_forwards(self, client=None) -> int:
+        """เลขที่ยังไม่ดำเนินการ → ค้นหาเลขนั้นในกลุ่มปลายทางของเว็บมันโดยตรง
+
+        บอทจับ Forward จากข้อความสด ถ้ารอบไหนพลาด (รีสตาร์ท · อัปเดตหลุด · Telegram สั่งรอ)
+        จะไม่มีอะไรตามเก็บ → งานค้างถาวรทั้งที่ Forward ไปแล้ว ตัวนี้คือตาข่ายรองรับ
+        เจอแล้วส่งเข้า on_dest_message เส้นทางเดิม (ตรวจเว็บ · ลงสมุด · ปิดงาน · เก็บกวาด Discord)"""
+        client = client or self.get_tg_client()
+        if client is None or not self.db or not self.dests or self.missed_days <= 0:
+            return 0
+        try:
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=self.missed_days)).isoformat()
+            res = await self._db(lambda: self.db.from_(REFS_TABLE).select("ref, web")
+                                 .in_("status", list(MISSED_STATUSES)).eq("deleted", False)
+                                 .gte("msg_time", cutoff).order("msg_time", desc=True)
+                                 .limit(MISSED_MAX_PER_ROUND * 5).execute())
+        except Exception as e:
+            logger.warning(f"[ADJUST] อ่านเลขที่ยังไม่ดำเนินการไม่ได้: {e}")
+            return 0
+        rows = res.data or []
+        if not rows:
+            return 0
+        now = asyncio.get_running_loop().time()
+        if len(self._missed_tried) > 500:                  # กันโตไม่หยุด
+            self._missed_tried = {k: v for k, v in self._missed_tried.items() if now - v < 86400}
+        by_web = {str(g.get("web") or "").strip().lower(): (cid, g) for cid, g in self.dests.items()}
+        found = tried = 0
+        for r in rows:
+            if tried >= MISSED_MAX_PER_ROUND:
+                break
+            ref = r.get("ref")
+            dest = by_web.get(str(r.get("web") or "").strip().lower())
+            if not ref or dest is None:
+                continue                                   # เว็บนี้ยังไม่ได้ตั้งกลุ่มปลายทาง
+            last = self._missed_tried.get(ref)
+            if last is not None and now - last < MISSED_RETRY_MIN * 60:
+                continue                                   # เพิ่งค้นไป ยังไม่ถึงรอบ
+            chat_id, g = dest
+            self._missed_tried[ref] = now
+            tried += 1
+            ent = peer_id(g.get("raw"), chat_id)
+            try:
+                async for m in client.iter_messages(ent, search=ref, limit=3):
+                    if await self.on_dest_message(m, ent):
+                        found += 1
+                        break
+            except Exception as e:
+                if type(e).__name__ == "FloodWaitError":    # Telegram ขอให้ช้าลง → หยุดรอบนี้ รอบหน้าค่อยลองใหม่
+                    logger.warning(f"[ADJUST] Telegram ขอให้รอ {getattr(e, 'seconds', '?')} วิ → หยุดตามเก็บรอบนี้")
+                    break
+                logger.warning(f"[ADJUST] ค้นเลข {ref} ในกลุ่ม {g.get('name') or chat_id} ไม่ได้: {e}")
+        if found:
+            logger.info(f"[ADJUST] ตามเก็บ Forward ที่พลาด: ค้น {tried} เลข · เจอและปิดงาน {found}")
+        return found
 
     # ---------------- ย้อนเก็บครั้งเดียว (สั่งผ่าน settings) ----------------
     async def check_catchup_request(self) -> None:
@@ -1078,6 +1171,10 @@ class AdjustRefs:
             await self._patch(row["id"], {"assigned_channel_id": str(ch.id), "assigned_message_id": str(sent.id)})
 
     # ---------------- ก่อนเลิกกะ: มอบหมายงานที่ค้างอัตโนมัติ ----------------
+    def shift_on(self, shift: str | None) -> bool:
+        """กะนี้เปิดใช้งานระบบปรับยอดไหม (ไม่ได้ตั้งไว้ = ทุกกะ)"""
+        return not self.shifts or str(shift or "").strip() in self.shifts
+
     def ending_shift(self, now: datetime) -> str | None:
         """กะที่จะเลิกภายใน REMIND_BEFORE_MIN นาที (None = ไม่อยู่ในช่วงก่อนเลิกกะ)"""
         for s in list(nickname.REG.shifts):
@@ -1091,6 +1188,8 @@ class AdjustRefs:
         shift = self.ending_shift(now)
         if shift is None:
             return 0
+        if not self.shift_on(shift):
+            return 0        # กะนี้ปิดใช้งานระบบปรับยอด → ไม่มอบหมายอัตโนมัติ (ไปรอรอบของกะถัดไปที่เปิดไว้)
         try:
             res = await self._db(lambda: self.db.from_(REFS_TABLE).select("id, ref, web")
                                  .eq("status", "pending").eq("deleted", False).execute())
