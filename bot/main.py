@@ -322,6 +322,19 @@ STREAM_CHECK_EVERY = 10           # เช็คทุกกี่วินา�
 # คนที่ไม่ต้องเตือน — ติ๊กในเว็บ K36 หน้า Discord → "เตือนแชร์จอ" (settings key stream_alert_exempt = [username,...])
 STREAM_EXEMPT_KEY = "stream_alert_exempt"
 STREAM_EXEMPT: set[str] = set()   # username ตัวพิมพ์เล็ก
+# ห้องเสียงที่ไม่ต้องเตือน — เลือกในหน้าเดียวกัน (stream_alert_rooms = [channel_id,...]) · บอทส่งรายชื่อห้องให้เว็บใน stream_alert_room_list
+STREAM_ROOMS_KEY = "stream_alert_rooms"
+STREAM_ROOM_LIST_KEY = "stream_alert_room_list"
+STREAM_EXEMPT_ROOMS: set[str] = set()
+
+
+def parse_id_set(raw, old: set[str]) -> set[str]:
+    """JSON array → set ของข้อความ · อ่านไม่ออก → ใช้ค่าเดิม (กันเตือนผิดเพราะค่าพัง)"""
+    try:
+        lst = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return old
+    return {str(x).strip() for x in lst} if isinstance(lst, list) else set()
 
 
 def info_limit(info: dict) -> int | None:
@@ -490,7 +503,7 @@ TODAY_WEB: dict[str, list[str]] = {}
 
 async def load_today_webs() -> None:
     """อ่านสีเว็บ + ตารางหน้าที่ของวันนี้จาก K36 แล้วคำนวณว่าใครทำเว็บไหน"""
-    global WEB_EMOJI, TODAY_WEB, STREAM_EXEMPT
+    global WEB_EMOJI, TODAY_WEB, STREAM_EXEMPT, STREAM_EXEMPT_ROOMS
     if not supabase or not EMPLOYEES:
         return
     if REGISTRY_DIRTY:
@@ -512,7 +525,7 @@ async def load_today_webs() -> None:
     except Exception as e:
         logger.warning(f"[WEB_NICK] โหลดสีเว็บไม่ได้ ใช้ค่าเดิม: {e}")
     now = get_thai_time()
-    keys = sorted({k for emp in EMPLOYEES.values() for k in nickname.roster_keys(emp, now)} | {STREAM_EXEMPT_KEY})
+    keys = sorted({k for emp in EMPLOYEES.values() for k in nickname.roster_keys(emp, now)} | {STREAM_EXEMPT_KEY, STREAM_ROOMS_KEY})
     try:
         res = await sb(lambda: supabase.from_("settings").select("key, value").in_("key", keys).execute())
     except Exception as e:
@@ -527,6 +540,10 @@ async def load_today_webs() -> None:
     if exempt != STREAM_EXEMPT:
         logger.info(f"[STREAM] ไม่ต้องเตือนแชร์จอ {len(exempt)} คน: {', '.join(sorted(exempt)) or '-'}")
         STREAM_EXEMPT = exempt
+    rooms = parse_id_set(rows.pop(STREAM_ROOMS_KEY, None), STREAM_EXEMPT_ROOMS)
+    if rooms != STREAM_EXEMPT_ROOMS:
+        logger.info(f"[STREAM] ห้องที่ไม่ต้องเตือนแชร์จอ {len(rooms)} ห้อง")
+        STREAM_EXEMPT_ROOMS = rooms
     sources: dict[str, str] = {}
     new = nickname.resolve_today_webs(EMPLOYEES, rows, now, sources)
     # log เฉพาะคนที่เว็บเปลี่ยน (บอกด้วยว่าเอามาจากตารางไหน — ไว้ตรวจเวลาสีไม่ตรง)
@@ -1113,10 +1130,20 @@ class ActivityBot(discord.Client):
         await asyncio.sleep(45)                         # รอโหลดหน้าที่ + รายชื่อคนที่พักอยู่ก่อน
         while True:
             try:
+                await self.publish_stream_rooms()
                 await self.stream_tick(time_module.time())
             except Exception as e:
                 logger.warning(f"[STREAM] error: {e}")
             await asyncio.sleep(STREAM_CHECK_EVERY)
+
+    async def publish_stream_rooms(self) -> None:
+        """ส่งรายชื่อห้องเสียง (ไม่รวมห้องกินข้าว) ให้เว็บ K36 ใช้เลือก — เขียนเฉพาะตอนรายชื่อเปลี่ยน"""
+        rooms = [{"id": str(ch.id), "name": ch.name} for g in self.guilds for ch in g.voice_channels if not is_destination(ch.id)]
+        if not supabase or not rooms or rooms == getattr(self, "_stream_rooms_sent", None):
+            return
+        val = json.dumps(rooms, ensure_ascii=False)
+        await sb(lambda: supabase.from_("settings").upsert({"key": STREAM_ROOM_LIST_KEY, "value": val}, on_conflict="key").execute())
+        self._stream_rooms_sent = rooms
 
     def must_stream(self, member) -> bool:
         """ต้องแชร์จอไหม: พนักงานที่มีหน้างาน (มีสีเว็บ) + อยู่ห้องทำงาน + ไม่ได้พัก"""
@@ -1128,6 +1155,8 @@ class ActivityBot(discord.Client):
         ch = member.voice.channel if member.voice else None
         if ch is None or is_destination(ch.id):
             return False                                # ไม่อยู่ห้องเสียง / อยู่ห้องกินข้าว
+        if str(ch.id) in STREAM_EXEMPT_ROOMS:
+            return False                                # ห้องนี้ตั้ง "ไม่ต้องเตือน" ไว้ในเว็บ K36
         if any(i.get("discord_id") == did for i in OUT_INFO.values()):
             return False                                # กำลังพัก
         return True
@@ -2059,7 +2088,7 @@ async def watch_realtime_forever() -> None:
             def on_settings_change(*args, **_kw):
                 global REGISTRY_DIRTY
                 key = _rt_key(args)
-                if key.startswith("duty_roster_") or key == STREAM_EXEMPT_KEY:
+                if key.startswith("duty_roster_") or key in (STREAM_EXEMPT_KEY, STREAM_ROOMS_KEY):
                     loop.call_soon_threadsafe(NICK_SYNC_NOW.set)
                 elif key in nickname.REGISTRY_KEYS or key.startswith(("open_time_", "close_time_")):
                     logger.info(f"[REGISTRY] Realtime: {key} เปลี่ยน → โหลดทะเบียนใหม่")
