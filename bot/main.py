@@ -909,6 +909,8 @@ class ActivityBot(discord.Client):
         self._last_notified_channel: dict[int, int] = {}
         # member_id → discord.Message ของกิจกรรมล่าสุด (ใช้สำหรับ reply ตอนกลับที่นั่ง)
         self._last_activity_message: dict[int, discord.Message] = {}
+        # member_id → ข้อความ "แชทที่ยังไม่ได้ตอบถูกโยน" (จากบอทกระจายแชท K36) — ลบพร้อมชุดข้อความพักตอนกลับ
+        self._ss_notice_msgs: dict[int, list] = {}
         # ── ห้องที่ต้องย้ายกลับ ──
         # [FIX] เดิมใช้ "ห้องที่อยู่นานสุดในชั่วโมงนี้" อย่างเดียว ซึ่งถูกล้างทุกต้นชั่วโมง
         #       → กินข้าวข้ามชั่วโมง (เช่น ไป 12:50 กลับ 13:10) บอทหาห้องเดิมไม่เจอ ไม่ย้ายกลับ
@@ -1698,7 +1700,7 @@ class ActivityBot(discord.Client):
                     self._sweep_channels[notify_vc.id] = time_module.time()   # ให้ตัวเก็บกวาดตามดูห้องนี้
                     # 🧹 กลับที่นั่งแล้ว → ลบชุดข้อความ (แจ้งไป + แจ้งกลับ) ออกจากห้อง หลังหน่วงเวลาให้เห็นสักครู่
                     if BREAK_MSG_DELETE_AFTER >= 0:
-                        for msg in (ref_msg, sent_msg):
+                        for msg in (ref_msg, sent_msg, *self._ss_notice_msgs.pop(member.id, [])):
                             if msg is not None:
                                 try:
                                     await msg.delete(delay=BREAK_MSG_DELETE_AFTER)
@@ -1995,6 +1997,7 @@ def start_background_sync() -> None:
         return
     _bg_started = True
     spawn(watch_realtime_forever())
+    spawn(poll_ss_notices_forever())
     spawn(poll_data_forever())
     spawn(bot_status_heartbeat())
 
@@ -2040,6 +2043,61 @@ def _rt_key(args) -> str:
     except Exception:
         pass
     return str(args[:1])
+
+
+SS_NOTICE_EVERY = 15   # วินาที — เช็คข้อความแจ้งจากบอทกระจายแชท SaleSmartly (K36)
+
+
+async def poll_ss_notices_forever() -> None:
+    """บอทกระจายแชท (K36) โยนแชทที่ลูกค้ารอคำตอบของคนที่กดพักไปให้คนอื่น → ฝากข้อความไว้ที่ Supabase
+    ตัวนี้รับข้อความแล้วตอบใต้ข้อความ "ไป..." ของคนนั้น ในห้องเดียวกับที่แจ้งพัก
+    แยกเป็นอิสระ: พัง/ไม่มีฟังก์ชันใน Supabase ก็ไม่กระทบการแจ้งพัก ย้ายห้อง นับแชท"""
+    missing_logged = False
+    while True:
+        await asyncio.sleep(SS_NOTICE_EVERY)
+        try:
+            res = await sb(lambda: supabase.rpc("botlink_take_ss_notices").execute())
+            rows = res.data if isinstance(res.data, list) else []
+        except Exception as e:
+            if not missing_logged:
+                logger.warning(f"[SS-NOTICE] อ่านข้อความแจ้งไม่ได้: {type(e).__name__}: {str(e)[:150]}")
+                missing_logged = True
+            continue
+        missing_logged = False
+        for row in rows:
+            try:
+                await deliver_ss_notice(row)
+            except Exception as e:
+                logger.warning(f"[SS-NOTICE] ส่งไม่สำเร็จ {row.get('staff_name')}: {e}")
+
+
+async def deliver_ss_notice(row: dict) -> None:
+    name = str(row.get("staff_name") or "").strip().upper()
+    text = str(row.get("text") or "").strip()
+    if not name or not text:
+        return
+    emp = EMPLOYEES.get(TID_BY_NAME.get(name, ""))
+    if not emp:
+        logger.info(f"[SS-NOTICE] ไม่พบ {name} ในรายชื่อพนักงาน — ข้าม")
+        return
+    _guild, member = await discord_bot.find_member(emp["discord_id"])
+    if member is None:
+        logger.info(f"[SS-NOTICE] ไม่พบ {name} ใน Discord — ข้าม")
+        return
+    ref = discord_bot._last_activity_message.get(member.id)
+    sent = None
+    if ref is not None:
+        sent = await ref.reply(text)                       # ตอบใต้ข้อความ "ไป..." ของคนนั้น
+    else:
+        ch_id = discord_bot._last_notified_channel.get(member.id)
+        ch = await discord_bot.find_voice_channel_by_id(str(ch_id)) if ch_id else None
+        if ch is not None:
+            sent = await ch.send(f"**{name}** {text}")
+    if sent is None:
+        logger.info(f"[SS-NOTICE] {name} ไม่มีข้อความพักที่จะตอบ (อาจกลับที่นั่งแล้ว/บอทรีสตาร์ท) — ข้าม")
+        return
+    discord_bot._ss_notice_msgs.setdefault(member.id, []).append(sent)
+    logger.info(f"[SS-NOTICE] {name}: {text}")
 
 
 async def watch_realtime_forever() -> None:
