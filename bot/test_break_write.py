@@ -277,5 +277,52 @@ async def replay_flow():
 
 asyncio.run(replay_flow())
 
+
+# ---------------- เก็บตก "กลับที่นั่ง" ที่บอทเช็คอินตอบว่าไม่มีกิจกรรม (เคสจริง 29/12) ----------------
+async def failed_return_case(press_min, text="❌ กลับที่นั่ง ไม่สามารถทำได้ ไม่มีกิจกรรม\nรหัสผู้ใช้：222", replay=True):
+    """เริ่มพัก 20 นาทีที่แล้ว · press_min = กดกลับกี่นาทีหลังเริ่มพัก → (break_end ของ 2 ตาราง, ยังพักอยู่ไหม, เวลาที่แจ้ง)"""
+    db = DB()
+    M.supabase = db
+    start = M.get_thai_time().replace(microsecond=0) - timedelta(minutes=20)
+    M.EMPLOYEES["222"] = {"name": "NEW", "discord_id": "9"}
+    M._currently_out.clear()
+    M.OUT_INFO.clear()
+    M._currently_out["222"] = "1001"
+    M.OUT_INFO["222"] = {"name": "NEW", "start": start}
+    for t in M.BREAK_TABLES:
+        db.tables[t] = [{"id": 1, "staff_name": "NEW", "break_date": M.get_break_date_from_time(start),
+                         "break_start": start.isoformat(), "break_end": None}]
+    sent = []
+
+    async def notify(*a):
+        sent.append(a[5])
+        return True, "x"
+    M.discord_bot.send_notification = notify
+    pressed = start + timedelta(minutes=press_min)
+    await M.handle_group_text("1001", "g", text, replay=replay, msg_dt=pressed.astimezone(timezone.utc))
+    return [db.tables[t][0]["break_end"] for t in M.BREAK_TABLES], "222" in M._currently_out, sent, pressed
+
+
+async def failed_return_flow():
+    M.SHIFT_CHAT_IDS.discard("1001")
+    ends, out, sent, _ = await failed_return_case(-1)
+    check("old failed return keeps new break open", (ends, out, sent), ([None, None], True, []))
+    ends, out, sent, _ = await failed_return_case(0)
+    check("same second keeps break open", (ends, out), ([None, None], True))
+    ends, out, sent, pressed = await failed_return_case(5)
+    check("late failed return uses pressed time", ends, [pressed.isoformat()] * 2)
+    check("late failed return clears state", (out, sent), (False, [M._tg_stamp(pressed)]))
+    ends, out, sent, _ = await failed_return_case(20, replay=False)
+    check("live failed return closes now", (None in ends, out, sent), (False, False, [None]))
+    # กลับสำเร็จตามปกติ ต้องได้ผลเหมือนเดิม
+    ok = "✅ ลงทะเบียนสำหรับ กลับที่นั่ง สำเร็จ\nรหัสผู้ใช้：222"
+    ends, out, _, _ = await failed_return_case(-1, ok)
+    check("old normal return ignored", (ends, out), ([None, None], True))
+    ends, out, _, pressed = await failed_return_case(5, ok)
+    check("normal return uses pressed time", (ends, out), ([pressed.isoformat()] * 2, False))
+
+
+asyncio.run(failed_return_flow())
+
 print(f"{passed} pass / {failed} fail")
 sys.exit(1 if failed else 0)

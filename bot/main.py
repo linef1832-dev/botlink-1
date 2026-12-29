@@ -2305,6 +2305,25 @@ async def start_telegram(on_activity):
 # ---------------------------------------------------------------------------
 # ประมวลผลข้อความในกลุ่มเช็คอิน (ใช้ทั้งข้อความสด และข้อความที่เก็บตกหลังรีสตาร์ท)
 # ---------------------------------------------------------------------------
+def _tg_stamp(msg_dt: datetime) -> str:
+    """เวลาของข้อความ Telegram → รูปแบบเดียวกับเวลาในข้อความ ("dd/mm HH:MM:SS" ในโซน TG_TZ)"""
+    if msg_dt.tzinfo is None:
+        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+    return msg_dt.astimezone(TG_TZ).strftime("%d/%m %H:%M:%S")
+
+
+def _before_current_break(tid: str, msg_dt: datetime | None) -> bool:
+    """ข้อความนี้ส่งมาก่อน (หรือพร้อม) เวลาเริ่มพักรอบปัจจุบันของคนนี้ไหม"""
+    start = (OUT_INFO.get(tid) or {}).get("start")
+    if start is None or msg_dt is None:
+        return False
+    if msg_dt.tzinfo is None:
+        msg_dt = msg_dt.replace(tzinfo=timezone.utc)
+    if start.tzinfo is None:
+        start = start.replace(tzinfo=TH_TZ)
+    return msg_dt <= start
+
+
 async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bool = False, msg_dt=None) -> bool:
     """คืน True ถ้าข้อความนี้เป็นเช็คอิน/กลับที่นั่ง/เตือน ที่บอทสนใจ
 
@@ -2329,15 +2348,9 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
         if replay:
             # ข้อความเก็บตก: ถ้าในข้อความไม่มีเวลา ให้ใช้เวลาของข้อความ Telegram (ไม่ใช่เวลาตอนนี้)
             if msg_dt is not None and not re.search(r"\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}", text):
-                a = msg_dt if msg_dt.tzinfo else msg_dt.replace(tzinfo=timezone.utc)
-                parsed["timestamp"] = a.astimezone(TG_TZ).strftime("%d/%m %H:%M:%S")
-            cur = OUT_INFO.get(tid)
-            cur_start = cur.get("start") if cur else None
-            if cur_start is not None and msg_dt is not None:
-                a = msg_dt if msg_dt.tzinfo else msg_dt.replace(tzinfo=timezone.utc)
-                b = cur_start if cur_start.tzinfo else cur_start.replace(tzinfo=TH_TZ)
-                if a <= b:
-                    return True          # ข้อความเก่ากว่าการพักรอบปัจจุบัน (เป็นของรอบก่อน) → ไม่เกี่ยวแล้ว
+                parsed["timestamp"] = _tg_stamp(msg_dt)
+            if _before_current_break(tid, msg_dt):
+                return True              # ข้อความเก่ากว่าการพักรอบปัจจุบัน (เป็นของรอบก่อน) → ไม่เกี่ยวแล้ว
             if parsed["is_return"] and tid not in _currently_out:
                 return True
             if not parsed["is_return"]:
@@ -2360,11 +2373,16 @@ async def handle_group_text(chat_id: str, group_name: str, text: str, replay: bo
             if tid_match:
                 tid = tid_match.group(1)
                 emp = EMPLOYEES.get(tid)
+                # [FIX] เก็บตก: กดกลับ "ก่อน" เริ่มพักรอบนี้ → ห้ามปิดพักรอบที่กำลังพักอยู่ (29/12 GRACIE/XANDER/MELIE)
+                if replay and _before_current_break(tid, msg_dt):
+                    return True
                 if emp and (not replay or tid in _currently_out):
                     # ปิด break session ใน Supabase เสมอ ไม่ว่าจะอยู่ใน _currently_out หรือไม่
                     # (กรณีบอท Telegram รีเซทข้ามตี 1 ทำให้ _currently_out ว่าง)
                     async with person_lock(emp["name"]):
-                        await _handle_failed_return(tid, emp, group_name)
+                        # เก็บตก → ใช้เวลาที่กดจริง ไม่ใช่เวลาที่บอทเพิ่งมาอ่านเจอ
+                        await _handle_failed_return(tid, emp, group_name,
+                                                    _tg_stamp(msg_dt) if replay and msg_dt else None)
             return True
         if not replay:
             logger.warning(f"[PARSE FAIL] Has รหัสผู้ใช้ but parse failed. Full text: {text!r}")
@@ -2688,9 +2706,10 @@ async def telegram_prewarn(tid: str, text: str = "") -> None:
     await discord_bot.send_prewarn(info, used if used is not None else (limit or 1) - 1, limit or 1)
 
 
-async def _handle_failed_return(tid: str, emp: dict, group_name: str) -> None:
-    """กด "กลับที่นั่ง" แต่บอทเช็คอินฝั่ง Telegram ตอบว่าไม่มีกิจกรรม (บอท Telegram รีเซท)"""
-    await supabase_close_break(emp["name"], None)
+async def _handle_failed_return(tid: str, emp: dict, group_name: str, timestamp: str | None = None) -> None:
+    """กด "กลับที่นั่ง" แต่บอทเช็คอินฝั่ง Telegram ตอบว่าไม่มีกิจกรรม (บอท Telegram รีเซท)
+    timestamp = เวลาที่กดจริง (ตอนเก็บตก) · None = ข้อความสด ใช้เวลาตอนนี้"""
+    await supabase_close_break(emp["name"], timestamp)
     # [FIX] เดิมย้ายกลับ/แจ้งเฉพาะคนที่อยู่ใน _currently_out
     #       ถ้าบอทจำไม่ได้ แต่คนนั้นยังนั่งอยู่ห้องกินข้าว → ก็ต้องย้ายกลับด้วย
     await discord_bot.wait_until_ready_event()
@@ -2699,7 +2718,7 @@ async def _handle_failed_return(tid: str, emp: dict, group_name: str) -> None:
         RETURNED_AT[str(emp["discord_id"])] = time_module.time()
         info = OUT_INFO.pop(tid, None)
         await discord_bot.send_notification(emp["discord_id"], emp["name"], "กลับที่นั่ง", True, group_name,
-                                            None, info)
+                                            timestamp, info)
     logger.info(f"[FAILED RETURN] {emp['name']} — closed break session (bot reset case)")
 
 
