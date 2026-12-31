@@ -869,6 +869,9 @@ _BREAK_MSG_RE = re.compile(
 _OVERDUE_RE = re.compile(r"[⏰⏳] <@!?\d+> \*\*(.+?)\*\* .* (?:เกินเวลาแล้ว|ใกล้ครบเวลา)")
 _STREAM_RE = re.compile(r"📺 <@!?\d+> \*\*(.+?)\*\* ยังไม่ได้แชร์จอ")
 _LATE_RE = re.compile(r"⏰ <@!?\d+> \*\*(.+?)\*\* .* กลับช้าไป \d+ นาที")
+# แจ้ง "แชทรอคำตอบถูกโยน" จากบอทกระจายแชท K36 (ตอบใต้ "ไป..." หรือส่งเป็น **ชื่อ** ⚠️ ...)
+_SS_NOTICE_RE = re.compile(r"(?:\*\*\S+\*\* )?⚠️ มีลูกค้ารอคำตอบ")
+SS_NOTICE_MAX_AGE = 6 * 3600   # พักนานสุดที่บอทกระจายแชทถือว่ายังพัก (6 ชม.) — เกินนี้ + เวลาลบ ถือว่าค้าง
 
 
 def parse_break_message(m, bot_user_id) -> tuple[str, str] | None:
@@ -1352,6 +1355,19 @@ class ActivityBot(discord.Client):
                                     pass
                             else:
                                 self._sweep_channels[ch.id] = time_module.time()
+                            continue
+                        if mine and _SS_NOTICE_RE.match(m.content or ""):
+                            # [FIX] บอทรีสตาร์ท → รายการรอลบในความจำหาย ข้อความแจ้งค้างถาวร
+                            # ลบเมื่อข้อความ "ไป..." ที่มันตอบอยู่ถูกลบไปแล้ว (ชุดไป-กลับครบเวลา) หรือเก่าเกิน 6 ชม. + เวลาลบ
+                            ref = m.reference
+                            orphan = bool(ref and ref.message_id) and isinstance(ref.resolved, discord.DeletedReferencedMessage)
+                            if orphan or (now - m.created_at).total_seconds() >= SS_NOTICE_MAX_AGE + min_age:
+                                try:
+                                    await m.delete()
+                                except Exception:
+                                    pass
+                            else:
+                                self._sweep_channels[ch.id] = time_module.time()   # ยังรออยู่ → ตามดูห้องนี้ต่อ
                             continue
                         od = _OVERDUE_RE.match(m.content or "") if mine else None
                         if od:
@@ -2097,6 +2113,7 @@ async def deliver_ss_notice(row: dict) -> None:
         logger.info(f"[SS-NOTICE] {name} ไม่มีข้อความพักที่จะตอบ (อาจกลับที่นั่งแล้ว/บอทรีสตาร์ท) — ข้าม")
         return
     discord_bot._ss_notice_msgs.setdefault(member.id, []).append(sent)
+    discord_bot._sweep_channels[sent.channel.id] = time_module.time()   # ให้ตัวเก็บกวาดตามลบ ถ้าบอทรีสตาร์ท
     logger.info(f"[SS-NOTICE] {name}: {text}")
 
 
